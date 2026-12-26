@@ -13,10 +13,14 @@
   - Ships a clean, PR-ready patch (`magicpods-core-patch/head-tracking.patch`) for `steam3d/MagicPodsCore` that raises the L2CAP `0x1001` receive MTU to `4096` and streams AirPods IMU quaternions over `$XDG_RUNTIME_DIR/magicpods-imu.sock` — so **ANC, Transparency, battery telemetry, High-Res Mic (`0x58`), and Head-Tracked Spatial Audio all work at the same time**.
   - Works **standalone** too (direct Linux `AF_BLUETOOTH` L2CAP `0x1001` reader or OpenTrack UDP `:4242` input) when MagicPods is not installed.
 - **TV vs. Handheld Ergonomics:**
-  - **Fixed Screen (Steam Machine / TV):** Anchors the 7.1 soundstage to the screen with one-tap **Recenter Now**.
-  - **Auto-Recenter (Steam Deck / Handheld):** Smoothly drifts neutral orientation back toward your gaze over a configurable time constant (2–20s).
-- **Per-Game Profiles:** Remember `Off` / `Static` / `Head-Tracked` and HRTF profile per Steam App ID.
-- **Bundled + Custom SOFA HRTFs:** Ships with Neutral Studio (MIT KEMAR), Natural Balanced (IRCAM LISTEN), and Cinema Room (SADIE II 48 kHz), plus automatic discovery of custom `.sofa` files in `~/.config/spatialpods/hrtf/`.
+  - **Smart Auto-Recenter (toggleable):** Velocity-gated stillness dwell keeps the soundstage locked during quick glances and glides smoothly to center when you settle at a new angle.
+  - **In-Game Controller Hotkey:** Recenter mid-game without opening the Quick Access Menu (`L1 + R1 + L3`, `L1 + R1 + R3`, or `Select + R3`, plus `SIGUSR1` / `scripts/recenter.sh`), with a subtle SteamOS toast confirmation.
+  - **Handheld Screen Lock (Steam Deck IMU Fusion):** On Steam Deck LCD/OLED, fuses the Deck's built-in `hid-steam` motion sensor so turning in a chair keeps audio locked to the handheld screen.
+- **Auto-Bypass & Bluetooth Codec Toggle:**
+  - **Auto-Bypass When Disconnected / Earbuds Removed:** Cleanly restores TV/speaker output when AirPods disconnect or leave your ears, and resumes your spatial mode automatically on reconnect.
+  - **One-Tap Codec Switching:** Displays active Bluetooth A2DP codec and latency hint (`SBC-XQ` vs `AAC`) with one-tap switching right inside SpatialPods.
+- **Per-Game Profiles & Live Acoustic Tuning:** Remember settings per Steam App ID, plus click-free live **Room Ambience**, **Stage Width (`25°–55°`)**, and **L/R Balance (`±3 dB`)** sliders.
+- **Bundled + Custom SOFA HRTFs:** Ships with **Reference Neutral (Neumann KU100)**, **Cinema Room (SADIE II H20)**, **Natural Balanced (IRCAM LISTEN)**, and **Neutral Studio (MIT KEMAR)**, plus automatic discovery of custom `.sofa` files in `~/.config/spatialpods/hrtf/`.
 
 ## Architecture
 

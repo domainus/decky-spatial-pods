@@ -43,6 +43,21 @@ impl Default for ImuSourceMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecenterHotkey {
+    Off,
+    L1R1L3,
+    L1R1R3,
+    SelectR3,
+}
+
+impl Default for RecenterHotkey {
+    fn default() -> Self {
+        Self::L1R1L3
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaemonConfig {
@@ -54,8 +69,12 @@ pub struct DaemonConfig {
     pub auto_recenter_secs: f32,
     pub tracking_gain: f32,
     pub speaker_radius: f32,
+    pub stage_width_deg: f32,
+    pub lr_balance_db: f32,
     pub room_ambience: f32,
     pub horizon_lock: bool,
+    pub handheld_screen_lock: bool,
+    pub recenter_hotkey: RecenterHotkey,
     pub invert_yaw: bool,
     pub invert_pitch: bool,
     pub imu_source: ImuSourceMode,
@@ -76,8 +95,12 @@ impl Default for DaemonConfig {
             auto_recenter_secs: 4.0,
             tracking_gain: 1.0,
             speaker_radius: 2.5,
+            stage_width_deg: 40.0,
+            lr_balance_db: 0.0,
             room_ambience: 0.10,
             horizon_lock: true,
+            handheld_screen_lock: true,
+            recenter_hotkey: RecenterHotkey::L1R1L3,
             invert_yaw: false,
             invert_pitch: false,
             imu_source: ImuSourceMode::Auto,
@@ -97,6 +120,12 @@ pub struct HrtfProfile {
     pub builtin: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodecOption {
+    pub id: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ActiveDevice {
     pub name: String,
@@ -105,8 +134,11 @@ pub struct ActiveDevice {
     pub model: u32,
     pub connected: bool,
     pub in_ear: Option<bool>,
+    pub ear_status: Option<String>,
     pub supports_head_tracking: bool,
     pub magicpods_head_tracking_api: bool,
+    pub bluetooth_codec: Option<String>,
+    pub bluetooth_codec_options: Vec<CodecOption>,
     pub source: String,
 }
 
@@ -125,9 +157,13 @@ pub struct DaemonStatus {
     pub config: DaemonConfig,
     pub pipewire_active: bool,
     pub pipewire_node_id: u32,
+    pub bypass_reason: Option<String>,
     pub target_sink: Option<String>,
     pub magicpods_connected: bool,
     pub active_imu_source: String,
+    pub deck_imu_available: bool,
+    pub deck_imu_active: bool,
+    pub recenter_seq: u64,
     pub active_device: Option<ActiveDevice>,
     pub pose: PoseTelemetry,
     pub profiles: Vec<HrtfProfile>,
@@ -181,6 +217,7 @@ fn scan_sofa_dir(dir: &Path, builtin: bool, out: &mut Vec<HrtfProfile>) {
         };
         let id = stem.to_string();
         let name = match stem {
+            "ku100_thk" => "Reference Neutral (Neumann KU100)".to_string(),
             "mit_kemar_normal" => "Neutral Studio (MIT KEMAR)".to_string(),
             "ircam_listen_1002" => "Natural Balanced (IRCAM LISTEN)".to_string(),
             "sadie_h20" => "Cinema Room (SADIE II H20)".to_string(),

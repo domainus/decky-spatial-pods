@@ -35,6 +35,15 @@ int sp_pw_update_ambience(
     float er_cross
 );
 
+/*
+ * Updates left/right direct output mixer gains live without restarting the filter-chain.
+ */
+int sp_pw_update_balance(
+    SpPwBridge* bridge,
+    float gain_l,
+    float gain_r
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -19,8 +19,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_recenter_secs": 4.0,
     "tracking_gain": 1.0,
     "speaker_radius": 2.5,
+    "stage_width_deg": 40.0,
+    "lr_balance_db": 0.0,
     "room_ambience": 0.10,
     "horizon_lock": True,
+    "handheld_screen_lock": True,
+    "recenter_hotkey": "l1_r1_l3",
     "invert_yaw": False,
     "invert_pitch": False,
     "imu_source": "auto",
@@ -43,6 +47,7 @@ class Plugin:
             "use_per_game": False,
         }
         self._active_app_id: Optional[str] = None
+        self._event_task: Optional[asyncio.Task] = None
 
     def _resolve_deck_user(self) -> tuple[int, int, str]:
         user_name = getattr(decky, "DECKY_USER", None) or "deck"
@@ -211,6 +216,52 @@ class Plugin:
             "config_path": str(conf_path),
         }
 
+    def _check_magicpods_env(self) -> Dict[str, Any]:
+        _, _, home_dir = self._resolve_deck_user()
+        home = Path(home_dir)
+        plugin_dir = home / "homebrew" / "plugins" / "MagicPodsDecky"
+        core_bin = plugin_dir / "bin" / "magicpodscore"
+        stock_bak = (
+            (home / "magicpodscore.stock.bak").exists()
+            or (plugin_dir / "bin" / "magicpodscore.stock.bak").exists()
+        )
+        return {
+            "plugin_installed": plugin_dir.is_dir(),
+            "core_binary_present": core_bin.is_file(),
+            "stock_backup_present": stock_bak,
+        }
+
+    async def _daemon_event_loop(self) -> None:
+        while True:
+            try:
+                if not self._socket_path.exists():
+                    await asyncio.sleep(2.0)
+                    continue
+                reader, writer = await asyncio.open_unix_connection(str(self._socket_path))
+                try:
+                    writer.write(b'{"cmd":"subscribe"}\n')
+                    await writer.drain()
+                    while True:
+                        raw = await reader.readline()
+                        if not raw:
+                            break
+                        try:
+                            msg = json.loads(raw.decode("utf-8", errors="replace"))
+                        except json.JSONDecodeError:
+                            continue
+                        if msg.get("event") == "recentered":
+                            await decky.emit("spatialpods_recentered", msg)
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                await asyncio.sleep(2.0)
+
     async def _sync_config_with_retry(self, attempts: int = 30) -> Dict[str, Any]:
         last_err = "daemon socket timed out"
         for _ in range(attempts):
@@ -235,6 +286,7 @@ class Plugin:
             and self._active_app_id in self._state.get("per_game", {})
         )
         resp["bluez"] = self._check_bluez_device_id()
+        resp["magicpods_env"] = self._check_magicpods_env()
         return resp
 
     # --- Decky lifecycle ---
@@ -245,8 +297,16 @@ class Plugin:
             resp = await self._sync_config_with_retry(attempts=30)
             if not resp.get("ok"):
                 decky.logger.warning(f"Initial config sync failed: {resp.get('error')}")
+        self._event_task = asyncio.create_task(self._daemon_event_loop())
 
     async def _unload(self) -> None:
+        if self._event_task is not None:
+            self._event_task.cancel()
+            try:
+                await self._event_task
+            except asyncio.CancelledError:
+                pass
+            self._event_task = None
         self._stop_daemon()
 
     # --- Frontend RPC methods ---
@@ -295,6 +355,13 @@ class Plugin:
     async def recenter(self) -> Dict[str, Any]:
         try:
             resp = self._send_ipc({"cmd": "recenter"})
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        return self._decorate(resp)
+
+    async def set_codec(self, profile: str) -> Dict[str, Any]:
+        try:
+            resp = self._send_ipc({"cmd": "set_codec", "profile": str(profile)})
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         return self._decorate(resp)

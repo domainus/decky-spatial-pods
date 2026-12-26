@@ -134,20 +134,49 @@ pub fn cartesian_to_sofa(v: [f32; 3]) -> (f32, f32) {
     (az, el)
 }
 
+/// Compute 7.1 virtual speaker layout for a given front stage half-width (`stage_width_deg`, 25°–55°).
+/// Default `40.0°` matches `BASE_SPEAKERS_71` (FL/FR at ±40°, SL/SR at ±95°, RL/RR at ±140°).
+pub fn speakers_for_stage_width(stage_width_deg: f32) -> [(f32, f32); 7] {
+    let front = stage_width_deg.clamp(25.0, 55.0);
+    let side = (95.0 + (front - 40.0) * 0.35).clamp(85.0, 110.0);
+    let rear = (140.0 - (front - 40.0) * 0.20).clamp(130.0, 150.0);
+    [
+        (front, 0.0),          // spFL
+        (360.0 - front, 0.0),  // spFR
+        (0.0, 0.0),            // spFC
+        (rear, 0.0),           // spRL
+        (360.0 - rear, 0.0),   // spRR
+        (side, 0.0),           // spSL
+        (360.0 - side, 0.0),   // spSR
+    ]
+}
+
 /// Compute 7.1 speaker coordinates in head-centered SOFA frame given head yaw/pitch/roll (degrees).
+#[allow(dead_code)]
 pub fn rotated_speakers_71(
     yaw_deg: f32,
     pitch_deg: f32,
     roll_deg: f32,
     gain: f32,
 ) -> ([f32; 7], [f32; 7]) {
+    rotated_speakers_71_with_width(yaw_deg, pitch_deg, roll_deg, gain, BASE_SPEAKERS_71[0].0)
+}
+
+pub fn rotated_speakers_71_with_width(
+    yaw_deg: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
+    gain: f32,
+    stage_width_deg: f32,
+) -> ([f32; 7], [f32; 7]) {
     let g = gain.clamp(0.0, 2.0);
     let q_head = Quat::from_ypr_deg(yaw_deg * g, pitch_deg * g, roll_deg * g);
     let q_inv = q_head.conjugate();
+    let speakers = speakers_for_stage_width(stage_width_deg);
 
     let mut az = [0.0f32; 7];
     let mut el = [0.0f32; 7];
-    for (i, &(base_az, base_el)) in BASE_SPEAKERS_71.iter().enumerate() {
+    for (i, &(base_az, base_el)) in speakers.iter().enumerate() {
         let v_world = sofa_to_cartesian(base_az, base_el);
         let v_head = q_inv.rotate_vec3(v_world);
         let (a, e) = cartesian_to_sofa(v_head);
@@ -157,14 +186,20 @@ pub fn rotated_speakers_71(
     (az, el)
 }
 
-pub fn static_speakers_71() -> ([f32; 7], [f32; 7]) {
+pub fn static_speakers_71_with_width(stage_width_deg: f32) -> ([f32; 7], [f32; 7]) {
+    let speakers = speakers_for_stage_width(stage_width_deg);
     let mut az = [0.0f32; 7];
     let mut el = [0.0f32; 7];
-    for (i, &(a, e)) in BASE_SPEAKERS_71.iter().enumerate() {
+    for (i, &(a, e)) in speakers.iter().enumerate() {
         az[i] = a;
         el[i] = e;
     }
     (az, el)
+}
+
+#[allow(dead_code)]
+pub fn static_speakers_71() -> ([f32; 7], [f32; 7]) {
+    static_speakers_71_with_width(BASE_SPEAKERS_71[0].0)
 }
 
 /// Decompose an AirPods Z-up world-frame relative quaternion into (yaw, pitch, roll) degrees.

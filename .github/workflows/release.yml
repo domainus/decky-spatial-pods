@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Build Decky frontend
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Install PipeWire dev headers and patchelf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev pkg-config zip patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test and build portable spatialpods-daemon (glibc 2.35)
+        working-directory: daemon
+        run: |
+          cargo test
+          cargo build --release
+
+      - name: Syntax check Decky backend
+        run: python3 -m py_compile main.py
+
+      - name: Package SpatialPods-Decky.zip
+        run: |
+          mkdir -p bin out/SpatialPods
+          cp daemon/target/release/spatialpods-daemon bin/spatialpods-daemon
+          chmod +x bin/spatialpods-daemon
+          cp plugin.json package.json main.py LICENSE README.md out/SpatialPods/
+          cp -r dist bin assets out/SpatialPods/
+          (cd out && zip -r SpatialPods-Decky.zip SpatialPods)
+
+      - name: Build patched MagicPodsCore (head-tracking)
+        run: |
+          ./magicpods-core-patch/build-patched-core.sh
+          tar -czf out/magicpodscore-headtracking-linux-x86_64.tar.gz -C out/magicpodscore magicpodscore
+
+      - name: Generate SHA256 checksums
+        working-directory: out
+        run: sha256sum SpatialPods-Decky.zip magicpodscore-headtracking-linux-x86_64.tar.gz > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ### Quick Install (Decky Loader)
+            1. In Decky Loader settings, enable **Developer Mode** -> **Install Plugin from URL** (or **Install Plugin from ZIP**).
+            2. Point to `SpatialPods-Decky.zip` from the assets below.
+            3. *(Optional for shared Head Tracking with MagicPods)* Download `magicpodscore-headtracking-linux-x86_64.tar.gz`, extract `magicpodscore`, and run `./scripts/install-magicpods-patch.sh ./magicpodscore`.
+          files: |
+            out/SpatialPods-Decky.zip
+            out/magicpodscore-headtracking-linux-x86_64.tar.gz
+            out/SHA256SUMS.txt

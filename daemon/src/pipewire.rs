@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::config::BASE_SPEAKERS_71;
+use crate::config::CodecOption;
+use crate::magicpods::short_codec_label;
+use crate::math::speakers_for_stage_width;
 
 #[repr(C)]
 struct SpPwBridge {
@@ -26,6 +28,11 @@ extern "C" {
         bridge: *mut SpPwBridge,
         er_same: c_float,
         er_cross: c_float,
+    ) -> c_int;
+    fn sp_pw_update_balance(
+        bridge: *mut SpPwBridge,
+        gain_l: c_float,
+        gain_r: c_float,
     ) -> c_int;
 }
 
@@ -76,6 +83,15 @@ impl PwParamClient {
             Err(rc)
         }
     }
+
+    pub fn update_balance(&self, gain_l: f32, gain_r: f32) -> Result<(), i32> {
+        let rc = unsafe { sp_pw_update_balance(self.ptr, gain_l, gain_r) };
+        if rc >= 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
 }
 
 impl Drop for PwParamClient {
@@ -93,6 +109,7 @@ pub struct PipeWireEngine {
     active_sofa: Option<PathBuf>,
     active_target_sink: Option<String>,
     active_ambience_pct: i32,
+    active_balance_tenth_db: i32,
     previous_default_sink: Option<String>,
     conf_path: PathBuf,
 }
@@ -108,6 +125,7 @@ impl PipeWireEngine {
             active_sofa: None,
             active_target_sink: None,
             active_ambience_pct: -1,
+            active_balance_tenth_db: i32::MIN,
             previous_default_sink: None,
             conf_path,
         }
@@ -139,9 +157,12 @@ impl PipeWireEngine {
         target_sink: Option<&str>,
         radius: f32,
         room_ambience: f32,
+        stage_width_deg: f32,
+        lr_balance_db: f32,
     ) -> Result<u32, String> {
         let desired_target = target_sink.map(|s| s.to_string());
         let ambience_pct = (room_ambience.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let balance_tenth_db = (lr_balance_db.clamp(-3.0, 3.0) * 10.0).round() as i32;
         let same_graph = self.is_active()
             && self.active_sofa.as_deref() == Some(sofa_path)
             && self.active_target_sink == desired_target;
@@ -151,6 +172,11 @@ impl PipeWireEngine {
                 let amb = room_ambience.clamp(0.0, 1.0);
                 let _ = self.update_ambience(0.06 * amb, 0.16 * amb);
                 self.active_ambience_pct = ambience_pct;
+            }
+            if self.active_balance_tenth_db != balance_tenth_db {
+                let (gl, gr) = compute_lr_gains(sofa_path, lr_balance_db);
+                let _ = self.update_balance(gl, gr);
+                self.active_balance_tenth_db = balance_tenth_db;
             }
             return Ok(self.node_id());
         }
@@ -171,7 +197,14 @@ impl PipeWireEngine {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        let conf = build_filter_chain_conf(sofa_path, target_sink, radius, room_ambience);
+        let conf = build_filter_chain_conf(
+            sofa_path,
+            target_sink,
+            radius,
+            room_ambience,
+            stage_width_deg,
+            lr_balance_db,
+        );
         std::fs::write(&self.conf_path, conf)
             .map_err(|e| format!("failed to write filter-chain config: {e}"))?;
 
@@ -204,6 +237,7 @@ impl PipeWireEngine {
         self.active_sofa = Some(sofa_path.to_path_buf());
         self.active_target_sink = desired_target;
         self.active_ambience_pct = ambience_pct;
+        self.active_balance_tenth_db = balance_tenth_db;
 
         if self.bridge.is_none() || !self.bridge.as_ref().unwrap().is_connected() {
             self.bridge = PwParamClient::connect(VIRTUAL_SINK_NAME);
@@ -258,6 +292,18 @@ impl PipeWireEngine {
             .map_err(|rc| format!("pw_node_set_param ambience failed: {rc}"))
     }
 
+    pub fn update_balance(&mut self, gain_l: f32, gain_r: f32) -> Result<(), String> {
+        let Some(bridge) = self.bridge.as_ref() else {
+            return Err("PipeWire bridge not connected".to_string());
+        };
+        if bridge.node_id() == 0 {
+            return Err("SpatialPods virtual sink node not registered".to_string());
+        }
+        bridge
+            .update_balance(gain_l, gain_r)
+            .map_err(|rc| format!("pw_node_set_param balance failed: {rc}"))
+    }
+
     pub fn stop(&mut self) {
         self.stop_process_only();
         // Wait briefly for the prior virtual sink to disappear so bridge.node_id() tracks the new node.
@@ -265,11 +311,12 @@ impl PipeWireEngine {
         while self.node_id() != 0 && Instant::now() < clear_deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        // Restore underlying Bluetooth sink or previous default sink.
-        let restore_target = self
-            .active_target_sink
-            .take()
-            .or_else(|| self.previous_default_sink.take());
+        // Restore underlying Bluetooth sink (if still present) or previous default sink.
+        let active_target = self.active_target_sink.take();
+        let prev_default = self.previous_default_sink.take();
+        let restore_target = active_target
+            .filter(|name| find_node_id_by_name(name).is_some())
+            .or(prev_default);
         if let Some(name) = restore_target {
             if let Some(id) = find_node_id_by_name(&name) {
                 let _ = set_default_sink_by_id(id);
@@ -277,6 +324,8 @@ impl PipeWireEngine {
             move_active_streams_to_sink(&name);
         }
         self.active_sofa = None;
+        self.active_ambience_pct = -1;
+        self.active_balance_tenth_db = i32::MIN;
     }
 
     fn stop_process_only(&mut self) {
@@ -315,6 +364,14 @@ fn calibration_for_sofa(sofa_path: &Path) -> ProfileCalibration {
         .unwrap_or("")
         .to_ascii_lowercase();
     match stem.as_str() {
+        // TH Köln Neumann KU100 dummy head (128-tap, flat 100Hz-4kHz @ +4.8 dB, right capsule +0.9 dB hotter).
+        "ku100_thk" => ProfileCalibration {
+            sofa_gain: 0.56,
+            right_trim: 0.90,
+            low_shelf_db: 0.5,
+            mid_cut_db: 0.0,
+            high_cut_db: 0.0,
+        },
         // SADIE II H20 is diffuse-field flat (±0.4 dB) but stored ~+19 dB loud with +0.7 dB L>R ear asymmetry.
         "sadie_h20" => ProfileCalibration {
             sofa_gain: 0.115,
@@ -349,14 +406,33 @@ fn calibration_for_sofa(sofa_path: &Path) -> ProfileCalibration {
     }
 }
 
+/// Compute left/right direct mixer gains combining per-SOFA symmetry trim and user L/R balance.
+/// Negative `lr_balance_db` attenuates right (favors Left); positive attenuates left (favors Right).
+pub fn compute_lr_gains(sofa_path: &Path, lr_balance_db: f32) -> (f32, f32) {
+    let cal = calibration_for_sofa(sofa_path);
+    let bal = lr_balance_db.clamp(-3.0, 3.0);
+    let (user_l, user_r) = if bal < 0.0 {
+        (1.0, 10.0f32.powf(bal / 20.0))
+    } else if bal > 0.0 {
+        (10.0f32.powf(-bal / 20.0), 1.0)
+    } else {
+        (1.0, 1.0)
+    };
+    (user_l, cal.right_trim * user_r)
+}
+
 pub fn build_filter_chain_conf(
     sofa_path: &Path,
     target_sink: Option<&str>,
     radius: f32,
     room_ambience: f32,
+    stage_width_deg: f32,
+    lr_balance_db: f32,
 ) -> String {
     let sofa = escape_spa_string(&sofa_path.to_string_lossy());
     let cal = calibration_for_sofa(sofa_path);
+    let (gain_l, gain_r) = compute_lr_gains(sofa_path, lr_balance_db);
+    let speakers = speakers_for_stage_width(stage_width_deg);
     let r = radius.clamp(0.5, 10.0);
     let amb = room_ambience.clamp(0.0, 1.0);
     // Subtle cross-ear early reflections for natural out-of-head externalization without comb-echo
@@ -366,7 +442,7 @@ pub fn build_filter_chain_conf(
 
     let mut nodes = String::new();
     for (idx, name) in names.iter().enumerate() {
-        let (az, el) = BASE_SPEAKERS_71[idx];
+        let (az, el) = speakers[idx];
         nodes.push_str(&format!(
             "                    {{ type = sofa label = spatializer name = {name} config = {{ filename = \"{sofa}\" blocksize = 64 tailsize = 512 gain = {gain:.4} }} control = {{ \"Azimuth\" = {az:.2} \"Elevation\" = {el:.2} \"Radius\" = {r:.2} }} }}\n",
             gain = cal.sofa_gain,
@@ -409,8 +485,8 @@ context.modules = [
                     {{ type = builtin label = delay name = erDelayR config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.019 }} }}
                     {{ type = builtin label = bq_lowpass name = erLpL control = {{ "Freq" = 2800.0 "Q" = 0.65 }} }}
                     {{ type = builtin label = bq_lowpass name = erLpR control = {{ "Freq" = 2800.0 "Q" = 0.65 }} }}
-                    {{ type = builtin label = mixer name = outMixL control = {{ "Gain 1" = 1.000 "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
-                    {{ type = builtin label = mixer name = outMixR control = {{ "Gain 1" = {r_trim:.3} "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
+                    {{ type = builtin label = mixer name = outMixL control = {{ "Gain 1" = {l_gain:.3} "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
+                    {{ type = builtin label = mixer name = outMixR control = {{ "Gain 1" = {r_gain:.3} "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
                     {{ type = builtin label = bq_lowshelf name = eqLowL control = {{ "Freq" = 150.0 "Q" = 0.707 "Gain" = {low_db:.2} }} }}
                     {{ type = builtin label = bq_lowshelf name = eqLowR control = {{ "Freq" = 150.0 "Q" = 0.707 "Gain" = {low_db:.2} }} }}
                     {{ type = builtin label = bq_peaking name = eqMidL control = {{ "Freq" = 2600.0 "Q" = 0.75 "Gain" = {mid_db:.2} }} }}
@@ -474,7 +550,8 @@ context.modules = [
     }}
 ]
 "#,
-        r_trim = cal.right_trim,
+        l_gain = gain_l,
+        r_gain = gain_r,
         low_db = cal.low_shelf_db,
         mid_db = cal.mid_cut_db,
         high_db = cal.high_cut_db,
@@ -590,6 +667,92 @@ pub fn move_active_streams_to_sink(sink_name: &str) {
                 .args(["move-sink-input", id, sink_name])
                 .status();
         }
+    }
+}
+
+/// Detect active Bluetooth card codec and available A2DP profiles via `pactl` (standalone fallback).
+pub fn detect_bluetooth_codec(mac: Option<&str>) -> (Option<String>, Option<String>, Vec<CodecOption>) {
+    let output = match Command::new(tool_bin("pactl"))
+        .args(["--format=json", "list", "cards"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return (None, None, Vec::new()),
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return (None, None, Vec::new());
+    };
+    let Some(cards) = val.as_array() else {
+        return (None, None, Vec::new());
+    };
+    let mac_under = mac.map(|m| m.replace(':', "_").to_uppercase());
+    let mut chosen: Option<&serde_json::Value> = None;
+    for card in cards {
+        let Some(name) = card.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !name.starts_with("bluez_card.") {
+            continue;
+        }
+        if let Some(ref m) = mac_under {
+            if name.to_uppercase().contains(m) {
+                chosen = Some(card);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            chosen = Some(card);
+        }
+    }
+    let Some(card) = chosen else {
+        return (None, None, Vec::new());
+    };
+    let card_name = card.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let active = card
+        .get("active_profile")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let mut options = Vec::new();
+    if let Some(profiles) = card.get("profiles").and_then(|v| v.as_object()) {
+        for (id, info) in profiles {
+            if !id.starts_with("a2dp-sink") {
+                continue;
+            }
+            let available = info
+                .get("available")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !available {
+                continue;
+            }
+            let desc = info
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            options.push(CodecOption {
+                id: id.clone(),
+                label: short_codec_label(id, desc),
+            });
+        }
+    }
+    options.sort_by(|a, b| a.label.cmp(&b.label));
+    (card_name, active, options)
+}
+
+/// Switch a Bluetooth audio card's A2DP codec profile directly via `pactl set-card-profile`.
+pub fn set_bluetooth_codec(mac: Option<&str>, profile: &str) -> Result<(), String> {
+    let (card_name, _, _) = detect_bluetooth_codec(mac);
+    let Some(card) = card_name else {
+        return Err("No active Bluetooth audio card found".to_string());
+    };
+    let status = Command::new(tool_bin("pactl"))
+        .args(["set-card-profile", &card, profile])
+        .status()
+        .map_err(|e| format!("failed to run pactl set-card-profile: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("pactl set-card-profile {card} {profile} failed"))
     }
 }
 

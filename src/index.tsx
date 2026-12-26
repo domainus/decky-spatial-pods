@@ -9,12 +9,13 @@ import {
   ToggleField,
   staticClasses,
 } from "@decky/ui";
-import { callable, definePlugin } from "@decky/api";
+import { addEventListener, callable, definePlugin, removeEventListener, toaster } from "@decky/api";
 import { FaHeadphones } from "react-icons/fa";
 
 type SpatialMode = "off" | "static" | "head_tracked";
 type TrackingAnchor = "fixed_screen" | "auto_recenter";
 type ImuSourceMode = "auto" | "magic_pods" | "direct_l2cap" | "open_track";
+type RecenterHotkey = "off" | "l1_r1_l3" | "l1_r1_r3" | "select_r3";
 
 interface DaemonConfig {
   mode: SpatialMode;
@@ -25,8 +26,12 @@ interface DaemonConfig {
   auto_recenter_secs: number;
   tracking_gain: number;
   speaker_radius: number;
+  stage_width_deg: number;
+  lr_balance_db: number;
   room_ambience: number;
   horizon_lock: boolean;
+  handheld_screen_lock: boolean;
+  recenter_hotkey: RecenterHotkey;
   invert_yaw: boolean;
   invert_pitch: boolean;
   imu_source: ImuSourceMode;
@@ -43,6 +48,11 @@ interface HrtfProfile {
   builtin: boolean;
 }
 
+interface CodecOption {
+  id: string;
+  label: string;
+}
+
 interface ActiveDevice {
   name: string;
   address: string;
@@ -50,8 +60,11 @@ interface ActiveDevice {
   model: number;
   connected: boolean;
   in_ear: boolean | null;
+  ear_status: string | null;
   supports_head_tracking: boolean;
   magicpods_head_tracking_api: boolean;
+  bluetooth_codec: string | null;
+  bluetooth_codec_options: CodecOption[];
   source: string;
 }
 
@@ -68,9 +81,13 @@ interface DaemonStatus {
   config: DaemonConfig;
   pipewire_active: boolean;
   pipewire_node_id: number;
+  bypass_reason: string | null;
   target_sink: string | null;
   magicpods_connected: boolean;
   active_imu_source: string;
+  deck_imu_available: boolean;
+  deck_imu_active: boolean;
+  recenter_seq: number;
   active_device: ActiveDevice | null;
   pose: PoseTelemetry;
   profiles: HrtfProfile[];
@@ -87,11 +104,23 @@ interface StatusResponse {
     apple_device_id_configured: boolean;
     config_path: string;
   };
+  magicpods_env?: {
+    plugin_installed: boolean;
+    core_binary_present: boolean;
+    stock_backup_present: boolean;
+  };
+}
+
+interface RecenterEvent {
+  event: string;
+  source?: string;
+  seq?: number;
 }
 
 const getStatusRpc = callable<[], StatusResponse>("get_status");
 const setConfigRpc = callable<[Partial<DaemonConfig>], StatusResponse>("set_config");
 const recenterRpc = callable<[], StatusResponse>("recenter");
+const setCodecRpc = callable<[string], StatusResponse>("set_codec");
 const setActiveAppRpc = callable<[string | null], StatusResponse>("set_active_app");
 const setUsePerGameRpc = callable<[boolean], StatusResponse>("set_use_per_game");
 const restartDaemonRpc = callable<[], StatusResponse>("restart_daemon");
@@ -109,6 +138,13 @@ const IMU_SOURCE_OPTIONS: Array<{ data: ImuSourceMode; label: string }> = [
   { data: "open_track", label: "OpenTrack UDP (:4242)" },
 ];
 
+const HOTKEY_OPTIONS: Array<{ data: RecenterHotkey; label: string }> = [
+  { data: "l1_r1_l3", label: "L1 + R1 + L3" },
+  { data: "l1_r1_r3", label: "L1 + R1 + R3" },
+  { data: "select_r3", label: "Select + R3" },
+  { data: "off", label: "Disabled" },
+];
+
 function getRunningAppId(): string | null {
   try {
     const app = Router.MainRunningApp;
@@ -116,6 +152,30 @@ function getRunningAppId(): string | null {
   } catch {
     return null;
   }
+}
+
+function formatBypassReason(reason: string | null | undefined): string {
+  if (reason === "disconnected") return "Bypassed (AirPods disconnected)";
+  if (reason === "not_worn") return "Bypassed (Earbuds removed)";
+  return "Bypassed";
+}
+
+function formatEarStatus(status: string | null | undefined): string | null {
+  if (status === "worn") return "In ear";
+  if (status === "partially_worn") return "One earbud in";
+  if (status === "not_worn") return "Removed";
+  return null;
+}
+
+function describeCodecLatency(codecId: string | null | undefined): string {
+  if (!codecId) return "Unknown";
+  const low = codecId.toLowerCase();
+  if (low.includes("sbc_xq")) return "SBC-XQ · Low Latency (~60–90 ms)";
+  if (low.includes("aac")) return "AAC · Standard (~150–220 ms)";
+  if (low.includes("aptx_ll")) return "aptX LL · Ultra-Low Latency";
+  if (low.includes("ldac")) return "LDAC · Hi-Res";
+  if (low.includes("sbc")) return "SBC · Low Latency";
+  return codecId;
 }
 
 function Content() {
@@ -183,6 +243,16 @@ function Content() {
     }, 120);
   }, []);
 
+  const switchCodec = useCallback(async (profile: string) => {
+    setBusy(true);
+    try {
+      const next = await setCodecRpc(profile);
+      setResp(next);
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
   const st = resp?.status;
   const cfg = st?.config;
   const dev = st?.active_device;
@@ -192,6 +262,22 @@ function Content() {
     data: p.id,
     label: p.builtin ? p.name : `${p.name} (Custom)`,
   }));
+
+  const codecOptions = (dev?.bluetooth_codec_options ?? []).map((c) => ({
+    data: c.id,
+    label: c.label,
+  }));
+  const sbcXqOpt = dev?.bluetooth_codec_options?.find((c) =>
+    c.id.toLowerCase().includes("sbc_xq")
+  );
+  const aacOpt = dev?.bluetooth_codec_options?.find((c) =>
+    c.id.toLowerCase().includes("aac")
+  );
+  const isSbcXq = Boolean(dev?.bluetooth_codec?.toLowerCase().includes("sbc_xq"));
+  const earLabel = formatEarStatus(dev?.ear_status);
+
+  const mpPatched = Boolean(dev?.magicpods_head_tracking_api);
+  const mpInstalled = Boolean(resp?.magicpods_env?.plugin_installed || st?.magicpods_connected);
 
   return (
     <>
@@ -207,13 +293,19 @@ function Content() {
             </div>
             <div style={{ opacity: 0.8 }}>
               MagicPodsCore: {st?.magicpods_connected ? "Connected (:2020)" : "Not detected"}
+              {earLabel ? ` · ${earLabel}` : ""}
             </div>
             <div style={{ opacity: 0.8 }}>
               Spatial Sink:{" "}
               {st?.pipewire_active
                 ? `Active (node #${st.pipewire_node_id})`
-                : "Bypassed"}
+                : formatBypassReason(st?.bypass_reason)}
             </div>
+            {dev?.bluetooth_codec && (
+              <div style={{ opacity: 0.8 }}>
+                Codec: {describeCodecLatency(dev.bluetooth_codec)}
+              </div>
+            )}
             {st?.target_sink && (
               <div style={{ opacity: 0.7, wordBreak: "break-all" }}>
                 Output: {st.target_sink}
@@ -226,6 +318,30 @@ function Content() {
             )}
           </div>
         </PanelSectionRow>
+
+        {dev?.connected && sbcXqOpt && aacOpt && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={busy}
+              onClick={() => void switchCodec(isSbcXq ? aacOpt.id : sbcXqOpt.id)}
+            >
+              {isSbcXq ? "Switch Codec to AAC (Standard)" : "Switch Codec to SBC-XQ (Lower Latency)"}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+
+        {dev?.connected && codecOptions.length > 1 && !(sbcXqOpt && aacOpt && codecOptions.length === 2) && (
+          <PanelSectionRow>
+            <DropdownItem
+              label="Bluetooth Codec"
+              disabled={busy}
+              rgOptions={codecOptions}
+              selectedOption={dev.bluetooth_codec ?? codecOptions[0]?.data}
+              onChange={(opt) => void switchCodec(opt.data)}
+            />
+          </PanelSectionRow>
+        )}
       </PanelSection>
 
       <PanelSection title="Spatial Audio">
@@ -252,32 +368,72 @@ function Content() {
         )}
 
         {mode !== "off" && cfg && (
-          <PanelSectionRow>
-            <SliderField
-              label="Room Ambience"
-              description="Live early room reflections (no audio dropout)"
-              value={Math.round((cfg.room_ambience ?? 0.1) * 100)}
-              min={0}
-              max={100}
-              step={5}
-              showValue
-              valueSuffix="%"
-              onChange={(val) => updateSliderConfig({ room_ambience: val / 100 })}
-            />
-          </PanelSectionRow>
+          <>
+            <PanelSectionRow>
+              <SliderField
+                label="Room Ambience"
+                description="Live early room reflections (no audio dropout)"
+                value={Math.round((cfg.room_ambience ?? 0.1) * 100)}
+                min={0}
+                max={100}
+                step={5}
+                showValue
+                valueSuffix="%"
+                onChange={(val) => updateSliderConfig({ room_ambience: val / 100 })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <SliderField
+                label="Stage Width"
+                description="Front L/R virtual speaker spread"
+                value={Math.round(cfg.stage_width_deg ?? 40)}
+                min={25}
+                max={55}
+                step={1}
+                showValue
+                valueSuffix="°"
+                onChange={(val) => updateSliderConfig({ stage_width_deg: val })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <SliderField
+                label="L/R Balance"
+                description="Fine ear-fit trim (negative = Left, positive = Right)"
+                value={Number((cfg.lr_balance_db ?? 0).toFixed(1))}
+                min={-3.0}
+                max={3.0}
+                step={0.2}
+                showValue
+                valueSuffix=" dB"
+                onChange={(val) => updateSliderConfig({ lr_balance_db: val })}
+              />
+            </PanelSectionRow>
+          </>
         )}
 
         {cfg && (
-          <PanelSectionRow>
-            <ToggleField
-              label="Auto-Enable on AirPods Connect"
-              description="Switch to Static Spatial when MagicPods detects connected headphones"
-              checked={cfg.auto_activate_on_airpods}
-              onChange={(checked) =>
-                void updateConfig({ auto_activate_on_airpods: checked })
-              }
-            />
-          </PanelSectionRow>
+          <>
+            <PanelSectionRow>
+              <ToggleField
+                label="Auto-Bypass When Disconnected"
+                description="Restore TV/speakers when AirPods disconnect; resume your mode on reconnect"
+                checked={cfg.auto_activate_on_airpods}
+                onChange={(checked) =>
+                  void updateConfig({ auto_activate_on_airpods: checked })
+                }
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="Pause When Earbuds Removed"
+                description="Bypass spatial sink & tracking when MagicPods detects earbuds out of ears"
+                checked={cfg.pause_on_ear_remove ?? true}
+                onChange={(checked) =>
+                  void updateConfig({ pause_on_ear_remove: checked })
+                }
+              />
+            </PanelSectionRow>
+          </>
         )}
 
         <PanelSectionRow>
@@ -323,8 +479,19 @@ function Content() {
               <div style={{ opacity: 0.75 }}>
                 IMU: {st?.active_imu_source ?? "none"} (
                 {st?.pose.packets_per_sec.toFixed(0) ?? "0"} Hz)
+                {st?.deck_imu_active ? " · Deck IMU fused" : ""}
               </div>
             </div>
+          </PanelSectionRow>
+
+          <PanelSectionRow>
+            <DropdownItem
+              label="Recenter Hotkey"
+              description="Works in-game without opening Quick Access"
+              rgOptions={HOTKEY_OPTIONS}
+              selectedOption={cfg.recenter_hotkey ?? "l1_r1_l3"}
+              onChange={(opt) => void updateConfig({ recenter_hotkey: opt.data })}
+            />
           </PanelSectionRow>
 
           <PanelSectionRow>
@@ -388,6 +555,17 @@ function Content() {
             />
           </PanelSectionRow>
 
+          {st?.deck_imu_available && (
+            <PanelSectionRow>
+              <ToggleField
+                label="Handheld Screen Lock (Deck IMU)"
+                description="Fuse Steam Deck gyro so turning in a chair keeps audio locked to the handheld screen"
+                checked={cfg.handheld_screen_lock ?? true}
+                onChange={(checked) => void updateConfig({ handheld_screen_lock: checked })}
+              />
+            </PanelSectionRow>
+          )}
+
           <PanelSectionRow>
             <DropdownItem
               label="IMU Source"
@@ -419,6 +597,46 @@ function Content() {
 
       <PanelSection title="Diagnostics">
         <PanelSectionRow>
+          <div
+            style={{
+              fontSize: "12px",
+              padding: "8px 10px",
+              borderRadius: "6px",
+              background: mpPatched
+                ? "rgba(63, 185, 80, 0.14)"
+                : mpInstalled
+                ? "rgba(210, 153, 34, 0.16)"
+                : "rgba(255, 255, 255, 0.06)",
+              border: mpPatched
+                ? "1px solid rgba(63, 185, 80, 0.4)"
+                : mpInstalled
+                ? "1px solid rgba(210, 153, 34, 0.45)"
+                : "1px solid rgba(255, 255, 255, 0.12)",
+              display: "flex",
+              flexDirection: "column",
+              gap: "4px",
+            }}
+          >
+            <div style={{ fontWeight: 600 }}>
+              {mpPatched
+                ? "Patched MagicPodsCore Active"
+                : mpInstalled
+                ? "Stock MagicPodsCore Detected"
+                : "Standalone Mode"}
+            </div>
+            <div style={{ opacity: 0.85 }}>
+              {mpPatched
+                ? "Shared L2CAP head tracking, ANC, battery, and ear detection are active together."
+                : mpInstalled
+                ? "Static Spatial works now. For shared Head Tracking with MagicPods, install the patched magicpodscore binary via scripts/install-magicpods-patch.sh or the GitHub Release."
+                : "MagicPodsDecky is not installed. SpatialPods can connect directly to AirPods over L2CAP."}
+            </div>
+            {resp?.magicpods_env?.stock_backup_present && (
+              <div style={{ opacity: 0.7 }}>Stock backup detected (magicpodscore.stock.bak).</div>
+            )}
+          </div>
+        </PanelSectionRow>
+        <PanelSectionRow>
           <div style={{ fontSize: "12px", opacity: 0.8, display: "flex", flexDirection: "column", gap: "3px" }}>
             <div>
               BlueZ Apple DeviceID (004C):{" "}
@@ -427,10 +645,12 @@ function Content() {
                 : "Not set (optional if IMU already streams)"}
             </div>
             <div>
-              MagicPods Head-Tracking API:{" "}
-              {dev?.magicpods_head_tracking_api
-                ? "Available (patched MagicPodsCore)"
-                : "Stock MagicPodsCore (Static ready; patch Core for shared IMU)"}
+              Steam Deck IMU:{" "}
+              {st?.deck_imu_available
+                ? st.deck_imu_active
+                  ? "Active (fusing)"
+                  : "Detected (idle)"
+                : "Not present on this host"}
             </div>
           </div>
         </PanelSectionRow>
@@ -448,11 +668,28 @@ function Content() {
 }
 
 export default definePlugin(() => {
+  const onRecentered = (evt: RecenterEvent) => {
+    if (evt?.source && evt.source !== "ui") {
+      try {
+        toaster.toast({
+          title: "SpatialPods",
+          body: "Head tracking recentered",
+          duration: 1500,
+        });
+      } catch {
+        // Ignore toast errors when overlay is unavailable.
+      }
+    }
+  };
+  const listener = addEventListener<[RecenterEvent]>("spatialpods_recentered", onRecentered);
+
   return {
     name: "SpatialPods",
     titleView: <div className={staticClasses.Title}>SpatialPods</div>,
     content: <Content />,
     icon: <FaHeadphones />,
-    onDismount() {},
+    onDismount() {
+      removeEventListener("spatialpods_recentered", listener);
+    },
   };
 });

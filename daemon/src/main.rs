@@ -1,30 +1,41 @@
 mod aap_l2cap;
 mod config;
+mod deck_imu;
+mod hotkey;
 mod magicpods;
 mod math;
 mod opentrack;
 mod pipewire;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 
 use crate::aap_l2cap::{spawn_direct_l2cap_reader, ImuSample};
 use crate::config::{
-    discover_profiles, DaemonConfig, DaemonStatus, ImuSourceMode, PoseTelemetry, SpatialMode,
-    TrackingAnchor,
+    discover_profiles, ActiveDevice, CodecOption, DaemonConfig, DaemonStatus, ImuSourceMode,
+    PoseTelemetry, RecenterHotkey, SpatialMode, TrackingAnchor,
 };
+use crate::deck_imu::{fuse_airpods_with_deck, spawn_deck_imu_reader, DeckImuHandle};
+use crate::hotkey::spawn_gamepad_hotkey_listener;
 use crate::magicpods::{
     spawn_magicpods_imu_listener, spawn_magicpods_ws_client, MagicPodsCommand, MagicPodsSnapshot,
 };
-use crate::math::{rotated_speakers_71, static_speakers_71, HeadTrackerFilter, SmartRecenterParams};
+use crate::math::{
+    rotated_speakers_71_with_width, static_speakers_71_with_width, HeadTrackerFilter, Quat,
+    SmartRecenterParams,
+};
 use crate::opentrack::run_opentrack_listener;
-use crate::pipewire::{cleanup_stale_filter_chains, find_bluetooth_sink_for_mac, PipeWireEngine};
+use crate::pipewire::{
+    cleanup_stale_filter_chains, detect_bluetooth_codec, find_bluetooth_sink_for_mac,
+    set_bluetooth_codec, PipeWireEngine,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -32,6 +43,8 @@ enum ControlRequest {
     GetStatus,
     SetConfig { config: DaemonConfig },
     Recenter,
+    SetCodec { profile: String },
+    Subscribe,
     Shutdown,
 }
 
@@ -51,6 +64,7 @@ struct RuntimeState {
     tracker: HeadTrackerFilter,
     pose: PoseTelemetry,
     active_imu_source: String,
+    bypass_reason: Option<String>,
     last_error: Option<String>,
     direct_l2cap_stop: Option<oneshot::Sender<()>>,
     direct_l2cap_mac: Option<String>,
@@ -58,6 +72,13 @@ struct RuntimeState {
     magicpods_cmd_tx: mpsc::Sender<MagicPodsCommand>,
     magicpods_rx: watch::Receiver<MagicPodsSnapshot>,
     imu_tx: mpsc::Sender<ImuSample>,
+    hotkey_cfg: Arc<RwLock<RecenterHotkey>>,
+    deck_imu: Arc<DeckImuHandle>,
+    deck_imu_enabled: Arc<AtomicBool>,
+    deck_neutral_quat: Option<Quat>,
+    recenter_seq: u64,
+    event_tx: broadcast::Sender<String>,
+    codec_cache: (Instant, Option<String>, Vec<CodecOption>),
     last_imu_sample: Option<Instant>,
     last_pw_update: Instant,
     sample_counter: u32,
@@ -65,6 +86,14 @@ struct RuntimeState {
 }
 
 impl RuntimeState {
+    fn refresh_codec_cache(&mut self, mac: Option<&str>) -> (Option<String>, Vec<CodecOption>) {
+        if self.codec_cache.0.elapsed() >= Duration::from_secs(2) {
+            let (_, active, opts) = detect_bluetooth_codec(mac);
+            self.codec_cache = (Instant::now(), active, opts);
+        }
+        (self.codec_cache.1.clone(), self.codec_cache.2.clone())
+    }
+
     fn current_status(&mut self) -> DaemonStatus {
         let mp = self.magicpods_rx.borrow().clone();
         let profiles = discover_profiles(&self.assets_dir);
@@ -75,14 +104,54 @@ impl RuntimeState {
                 pose.recentering = false;
             }
         }
+
+        let mut active_device = mp.active_device;
+        let mac_for_codec = active_device.as_ref().map(|d| d.address.clone());
+        let needs_pactl_codec = active_device
+            .as_ref()
+            .map(|d| d.connected && d.bluetooth_codec_options.is_empty())
+            .unwrap_or(true);
+
+        if needs_pactl_codec {
+            let (codec_id, codec_opts) = self.refresh_codec_cache(mac_for_codec.as_deref());
+            if let Some(ref mut dev) = active_device {
+                if dev.bluetooth_codec.is_none() {
+                    dev.bluetooth_codec = codec_id;
+                }
+                if dev.bluetooth_codec_options.is_empty() {
+                    dev.bluetooth_codec_options = codec_opts;
+                }
+            } else if !codec_opts.is_empty() {
+                active_device = Some(ActiveDevice {
+                    name: "Bluetooth Audio".to_string(),
+                    address: String::new(),
+                    vendor: 0,
+                    model: 0,
+                    connected: true,
+                    in_ear: None,
+                    ear_status: None,
+                    supports_head_tracking: false,
+                    magicpods_head_tracking_api: false,
+                    bluetooth_codec: codec_id,
+                    bluetooth_codec_options: codec_opts,
+                    source: "pipewire".to_string(),
+                });
+            }
+        }
+
         DaemonStatus {
             config: self.config.clone(),
             pipewire_active: self.pw.is_active(),
             pipewire_node_id: self.pw.node_id(),
+            bypass_reason: self.bypass_reason.clone(),
             target_sink: self.pw.active_target_sink(),
             magicpods_connected: mp.connected,
             active_imu_source: self.active_imu_source.clone(),
-            active_device: mp.active_device,
+            deck_imu_available: self.deck_imu.is_available(),
+            deck_imu_active: self.deck_imu_enabled.load(Ordering::Relaxed)
+                && self.deck_imu.latest_quat().is_some(),
+            recenter_seq: self.recenter_seq,
+            active_device,
             pose,
             profiles,
             last_error: self.last_error.clone(),
@@ -98,17 +167,64 @@ impl RuntimeState {
             .map(|p| p.path.clone())
     }
 
-    fn reconcile(&mut self) {
+    fn trigger_recenter(&mut self, source: &str) {
+        self.tracker.recenter();
+        self.deck_neutral_quat = None;
+        self.recenter_seq = self.recenter_seq.saturating_add(1);
+        let (az, el) = static_speakers_71_with_width(self.config.stage_width_deg);
+        if self.pw.update_speakers(&az, &el, 0.0).is_ok() {
+            self.tracker.mark_sent();
+        }
+        self.pose.yaw_deg = 0.0;
+        self.pose.pitch_deg = 0.0;
+        self.pose.roll_deg = 0.0;
+        self.pose.recentering = false;
+        self.last_pw_update = Instant::now() - Duration::from_secs(1);
+
+        let evt = serde_json::json!({
+            "event": "recentered",
+            "source": source,
+            "seq": self.recenter_seq,
+        })
+        .to_string();
+        let _ = self.event_tx.send(evt);
+    }
+
+    fn apply_codec(&mut self, profile: &str) -> Result<(), String> {
         let mp = self.magicpods_rx.borrow().clone();
-        let connected_mac = mp
-            .active_device
-            .as_ref()
-            .filter(|d| d.connected)
-            .map(|d| d.address.clone());
+        if mp.connected {
+            if let Some(dev) = mp.active_device.as_ref().filter(|d| d.connected) {
+                if !dev.address.is_empty() && !dev.bluetooth_codec_options.is_empty() {
+                    let _ = self.magicpods_cmd_tx.try_send(
+                        MagicPodsCommand::SetBluetoothCodec {
+                            address: dev.address.clone(),
+                            profile: profile.to_string(),
+                        },
+                    );
+                    self.codec_cache.0 = Instant::now() - Duration::from_secs(10);
+                    return Ok(());
+                }
+            }
+        }
+        let mac = mp.active_device.as_ref().map(|d| d.address.as_str());
+        let res = set_bluetooth_codec(mac, profile);
+        self.codec_cache.0 = Instant::now() - Duration::from_secs(10);
+        res
+    }
 
-        let effective_mode = self.config.mode;
+    fn reconcile(&mut self) {
+        if let Ok(mut hk) = self.hotkey_cfg.write() {
+            *hk = self.config.recenter_hotkey;
+        }
 
-        if effective_mode == SpatialMode::Off {
+        let mp = self.magicpods_rx.borrow().clone();
+        let connected_device = mp.active_device.as_ref().filter(|d| d.connected);
+        let connected_mac = connected_device.map(|d| d.address.clone());
+
+        if self.config.mode == SpatialMode::Off {
+            self.bypass_reason = None;
+            self.deck_imu_enabled.store(false, Ordering::Relaxed);
+            self.deck_neutral_quat = None;
             self.stop_head_tracking();
             if self.pw.is_active() {
                 self.pw.stop();
@@ -119,6 +235,51 @@ impl RuntimeState {
             return;
         }
 
+        // Auto-bypass when AirPods/Bluetooth headphones disconnect or are removed from ears,
+        // without clobbering the user's preferred SpatialMode.
+        let bt_sink = self
+            .config
+            .target_sink
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| find_bluetooth_sink_for_mac(connected_mac.as_deref()));
+
+        let bypass = if self.config.auto_activate_on_airpods {
+            if mp.connected && connected_device.is_none() {
+                Some("disconnected".to_string())
+            } else if !mp.connected && bt_sink.is_none() {
+                Some("disconnected".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| {
+            if self.config.pause_on_ear_remove
+                && connected_device.and_then(|d| d.in_ear) == Some(false)
+            {
+                Some("not_worn".to_string())
+            } else {
+                None
+            }
+        });
+
+        if let Some(reason) = bypass {
+            self.bypass_reason = Some(reason);
+            self.deck_imu_enabled.store(false, Ordering::Relaxed);
+            self.stop_head_tracking();
+            if self.pw.is_active() {
+                self.pw.stop();
+            }
+            self.active_imu_source = "paused".to_string();
+            self.pose.packets_per_sec = 0.0;
+            self.pose.recentering = false;
+            self.last_error = None;
+            return;
+        }
+        self.bypass_reason = None;
+
         let Some(sofa_path) = self.resolve_sofa_path() else {
             self.last_error = Some(format!(
                 "No .sofa HRTF profiles found in {}/hrtf",
@@ -127,18 +288,13 @@ impl RuntimeState {
             return;
         };
 
-        let target_sink = self
-            .config
-            .target_sink
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| find_bluetooth_sink_for_mac(connected_mac.as_deref()));
-
         match self.pw.ensure_started(
             &sofa_path,
-            target_sink.as_deref(),
+            bt_sink.as_deref(),
             self.config.speaker_radius,
             self.config.room_ambience,
+            self.config.stage_width_deg,
+            self.config.lr_balance_db,
         ) {
             Ok(_) => {
                 self.last_error = None;
@@ -149,16 +305,44 @@ impl RuntimeState {
             }
         }
 
-        match effective_mode {
+        match self.config.mode {
             SpatialMode::Static => {
+                self.deck_imu_enabled.store(false, Ordering::Relaxed);
+                self.deck_neutral_quat = None;
                 self.stop_head_tracking();
                 self.active_imu_source = "static".to_string();
-                let (az, el) = static_speakers_71();
-                let _ = self.pw.update_speakers(&az, &el, self.config.speaker_radius);
+                let (az, el) = static_speakers_71_with_width(self.config.stage_width_deg);
+                let _ = self
+                    .pw
+                    .update_speakers(&az, &el, self.config.speaker_radius);
                 self.pose = PoseTelemetry::default();
             }
             SpatialMode::HeadTracked => {
+                let want_deck = self.config.handheld_screen_lock && self.deck_imu.is_available();
+                self.deck_imu_enabled.store(want_deck, Ordering::Relaxed);
+                if !want_deck {
+                    self.deck_neutral_quat = None;
+                }
                 self.ensure_head_tracking(&mp, connected_mac.as_deref());
+                // Immediately apply stage width / tracking gain / horizon lock updates to the active filter-chain.
+                let eff_pitch = if self.config.horizon_lock {
+                    0.0
+                } else {
+                    self.pose.pitch_deg
+                };
+                let eff_roll = if self.config.horizon_lock {
+                    0.0
+                } else {
+                    self.pose.roll_deg
+                };
+                let (az, el) = rotated_speakers_71_with_width(
+                    self.pose.yaw_deg,
+                    eff_pitch,
+                    eff_roll,
+                    self.config.tracking_gain,
+                    self.config.stage_width_deg,
+                );
+                let _ = self.pw.update_speakers(&az, &el, 0.0);
             }
             SpatialMode::Off => {}
         }
@@ -243,7 +427,7 @@ impl RuntimeState {
     }
 
     fn handle_imu_sample(&mut self, sample: ImuSample) {
-        if self.config.mode != SpatialMode::HeadTracked {
+        if self.config.mode != SpatialMode::HeadTracked || self.bypass_reason.is_some() {
             return;
         }
 
@@ -270,7 +454,14 @@ impl RuntimeState {
             glide_secs: self.config.auto_recenter_secs,
         };
 
-        let (yaw, pitch, roll, changed) = if let Some(q) = sample.quat {
+        let (yaw, pitch, roll, changed) = if let Some(mut q) = sample.quat {
+            // Fuse with Steam Deck built-in IMU when handheld screen lock is enabled & streaming.
+            if self.config.handheld_screen_lock {
+                if let Some(q_deck) = self.deck_imu.latest_quat() {
+                    let q_deck_neutral = *self.deck_neutral_quat.get_or_insert(q_deck);
+                    q = fuse_airpods_with_deck(q, q_deck, q_deck_neutral);
+                }
+            }
             self.tracker.update_quat(
                 q,
                 dt,
@@ -306,7 +497,13 @@ impl RuntimeState {
         if changed && update_interval_ok && self.pw.is_active() {
             let eff_pitch = if self.config.horizon_lock { 0.0 } else { pitch };
             let eff_roll = if self.config.horizon_lock { 0.0 } else { roll };
-            let (az, el) = rotated_speakers_71(yaw, eff_pitch, eff_roll, self.config.tracking_gain);
+            let (az, el) = rotated_speakers_71_with_width(
+                yaw,
+                eff_pitch,
+                eff_roll,
+                self.config.tracking_gain,
+                self.config.stage_width_deg,
+            );
             if self.pw.update_speakers(&az, &el, 0.0).is_ok() {
                 self.tracker.mark_sent();
                 self.last_pw_update = now;
@@ -376,9 +573,17 @@ async fn main() {
     let (mp_state_tx, mp_state_rx) = watch::channel(MagicPodsSnapshot::default());
     let (mp_cmd_tx, mp_cmd_rx) = mpsc::channel::<MagicPodsCommand>(16);
     let (imu_tx, mut imu_rx) = mpsc::channel::<ImuSample>(128);
+    let (recenter_tx, mut recenter_rx) = mpsc::channel::<&'static str>(8);
+    let (event_tx, _) = broadcast::channel::<String>(32);
+
+    let hotkey_cfg = Arc::new(RwLock::new(DaemonConfig::default().recenter_hotkey));
+    let deck_imu = DeckImuHandle::new();
+    let deck_imu_enabled = Arc::new(AtomicBool::new(false));
 
     spawn_magicpods_ws_client(mp_state_tx, mp_cmd_rx);
     spawn_magicpods_imu_listener(imu_tx.clone());
+    spawn_gamepad_hotkey_listener(hotkey_cfg.clone(), recenter_tx.clone());
+    spawn_deck_imu_reader(deck_imu.clone(), deck_imu_enabled.clone());
 
     let default_ot_port = DaemonConfig::default().opentrack_port;
     tokio::spawn(run_opentrack_listener(default_ot_port, imu_tx.clone()));
@@ -390,6 +595,7 @@ async fn main() {
         tracker: HeadTrackerFilter::new(),
         pose: PoseTelemetry::default(),
         active_imu_source: "none".to_string(),
+        bypass_reason: None,
         last_error: None,
         direct_l2cap_stop: None,
         direct_l2cap_mac: None,
@@ -397,6 +603,17 @@ async fn main() {
         magicpods_cmd_tx: mp_cmd_tx,
         magicpods_rx: mp_state_rx.clone(),
         imu_tx,
+        hotkey_cfg,
+        deck_imu,
+        deck_imu_enabled,
+        deck_neutral_quat: None,
+        recenter_seq: 0,
+        event_tx: event_tx.clone(),
+        codec_cache: (
+            Instant::now() - Duration::from_secs(10),
+            None,
+            Vec::new(),
+        ),
         last_imu_sample: None,
         last_pw_update: Instant::now() - Duration::from_secs(1),
         sample_counter: 0,
@@ -412,39 +629,52 @@ async fn main() {
         }
     });
 
+    // Gamepad hotkey + SIGUSR1 instant recenter consumer
+    let state_recenter = state.clone();
+    tokio::spawn(async move {
+        let mut sigusr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
+        loop {
+            tokio::select! {
+                Some(src) = recenter_rx.recv() => {
+                    let mut st = state_recenter.lock().await;
+                    if st.config.mode == SpatialMode::HeadTracked && st.bypass_reason.is_none() {
+                        st.trigger_recenter(src);
+                    }
+                }
+                _ = async {
+                    if let Some(ref mut s) = sigusr1 {
+                        s.recv().await
+                    } else {
+                        std::future::pending::<Option<()>>().await
+                    }
+                } => {
+                    let mut st = state_recenter.lock().await;
+                    if st.config.mode == SpatialMode::HeadTracked && st.bypass_reason.is_none() {
+                        st.trigger_recenter("sigusr1");
+                    }
+                }
+            }
+        }
+    });
+
     // Periodic reconciliation & MagicPods state watcher
     let state_watch = state.clone();
     let mut mp_watch = mp_state_rx;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3));
-        let mut was_device_connected = false;
         loop {
             tokio::select! {
                 _ = tick.tick() => {
                     let mut st = state_watch.lock().await;
-                    if st.config.mode != SpatialMode::Off && !st.pw.is_active() {
+                    if st.config.mode != SpatialMode::Off
+                        && (!st.pw.is_active() || st.config.auto_activate_on_airpods)
+                    {
                         st.reconcile();
                     }
                 }
                 changed = mp_watch.changed() => {
                     if changed.is_err() { break; }
                     let mut st = state_watch.lock().await;
-                    let mp_snap = st.magicpods_rx.borrow().clone();
-                    let device_connected = mp_snap
-                        .active_device
-                        .as_ref()
-                        .map(|d| d.connected)
-                        .unwrap_or(false);
-                    if st.config.auto_activate_on_airpods && mp_snap.connected {
-                        if device_connected && !was_device_connected && st.config.mode == SpatialMode::Off {
-                            st.config.mode = SpatialMode::Static;
-                        } else if !device_connected && was_device_connected && st.config.mode != SpatialMode::Off {
-                            st.config.mode = SpatialMode::Off;
-                        }
-                    }
-                    if mp_snap.connected {
-                        was_device_connected = device_connected;
-                    }
                     st.reconcile();
                 }
             }
@@ -478,11 +708,29 @@ async fn main() {
                 let Ok((stream, _)) = accept else { continue };
                 let st = state.clone();
                 let sd = shutdown_tx.clone();
+                let ev_tx = event_tx.clone();
                 tokio::spawn(async move {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut lines = BufReader::new(read_half).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        let resp = match serde_json::from_str::<ControlRequest>(&line) {
+                        let parsed = serde_json::from_str::<ControlRequest>(&line);
+                        if matches!(parsed, Ok(ControlRequest::Subscribe)) {
+                            let mut rx = ev_tx.subscribe();
+                            let ack = "{\"ok\":true,\"subscribed\":true}\n";
+                            if write_half.write_all(ack.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            while let Ok(msg) = rx.recv().await {
+                                let mut out = msg;
+                                out.push('\n');
+                                if write_half.write_all(out.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+
+                        let resp = match parsed {
                             Ok(ControlRequest::GetStatus) => {
                                 let mut guard = st.lock().await;
                                 ControlResponse {
@@ -503,16 +751,26 @@ async fn main() {
                             }
                             Ok(ControlRequest::Recenter) => {
                                 let mut guard = st.lock().await;
-                                guard.tracker.recenter();
-                                let (az, el) = static_speakers_71();
-                                if guard.pw.update_speakers(&az, &el, 0.0).is_ok() {
-                                    guard.tracker.mark_sent();
-                                }
-                                guard.last_pw_update = Instant::now() - Duration::from_secs(1);
+                                guard.trigger_recenter("ui");
                                 ControlResponse {
                                     ok: true,
                                     status: Some(guard.current_status()),
                                     error: None,
+                                }
+                            }
+                            Ok(ControlRequest::SetCodec { profile }) => {
+                                let mut guard = st.lock().await;
+                                match guard.apply_codec(&profile) {
+                                    Ok(()) => ControlResponse {
+                                        ok: true,
+                                        status: Some(guard.current_status()),
+                                        error: None,
+                                    },
+                                    Err(e) => ControlResponse {
+                                        ok: false,
+                                        status: Some(guard.current_status()),
+                                        error: Some(e),
+                                    },
                                 }
                             }
                             Ok(ControlRequest::Shutdown) => {
@@ -525,6 +783,7 @@ async fn main() {
                                     error: None,
                                 }
                             }
+                            Ok(ControlRequest::Subscribe) => unreachable!(),
                             Err(e) => ControlResponse {
                                 ok: false,
                                 status: None,
@@ -544,6 +803,7 @@ async fn main() {
     }
 
     let mut guard = state.lock().await;
+    guard.deck_imu_enabled.store(false, Ordering::Relaxed);
     guard.stop_head_tracking();
     guard.pw.stop();
     if socket_path.exists() {
@@ -558,19 +818,26 @@ fn run_smoke_test(assets_dir: &PathBuf) {
         "no SOFA profiles found under {}",
         assets_dir.display()
     );
-    let sofa = &profiles[0].path;
+    let sofa = profiles
+        .iter()
+        .find(|p| p.id == "ku100_thk")
+        .unwrap_or(&profiles[0])
+        .path
+        .clone();
     println!("Smoke testing PipeWire SOFA engine with {}", sofa.display());
     let mut pw = PipeWireEngine::new();
     let node_id = pw
-        .ensure_started(sofa, None, 2.5, 0.35)
+        .ensure_started(&sofa, None, 2.5, 0.35, 42.0, 0.0)
         .expect("failed to start PipeWire 7.1 SOFA virtual sink");
     println!("Virtual 7.1 sink active (node_id={node_id})");
 
-    let (az, el) = rotated_speakers_71(35.0, 12.0, 0.0, 1.0);
+    let (az, el) = rotated_speakers_71_with_width(35.0, 12.0, 0.0, 1.0, 42.0);
     pw.update_speakers(&az, &el, 2.0)
         .expect("failed to push live speaker rotation over libpipewire");
+    pw.update_balance(1.0, 0.9)
+        .expect("failed to push live L/R balance over libpipewire");
     println!(
-        "Live speaker update succeeded (center speaker rotated to az={:.1}°, el={:.1}°)",
+        "Live speaker + balance update succeeded (center speaker rotated to az={:.1}°, el={:.1}°)",
         az[2], el[2]
     );
 
