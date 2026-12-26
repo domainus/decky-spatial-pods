@@ -289,15 +289,18 @@ impl RuntimeState {
         self.pose.roll_deg = if self.config.horizon_lock { 0.0 } else { roll };
         self.pose.calibrated = self.tracker.is_calibrated();
 
-        // Cap PipeWire convolver reloads to ~25 Hz (40ms) and skip unchanged Radius
-        // so crossfades stay silky smooth without queuing DSP work.
+        // Cap PipeWire convolver reloads to ~25 Hz (40ms) and skip unchanged Radius.
+        // Only mark the pose as sent when we actually push it to PipeWire so final resting
+        // poses are never dropped between rate-limit ticks.
         let update_interval_ok = now.duration_since(self.last_pw_update) >= Duration::from_millis(40);
         if changed && update_interval_ok && self.pw.is_active() {
             let eff_pitch = if self.config.horizon_lock { 0.0 } else { pitch };
             let eff_roll = if self.config.horizon_lock { 0.0 } else { roll };
             let (az, el) = rotated_speakers_71(yaw, eff_pitch, eff_roll, self.config.tracking_gain);
-            let _ = self.pw.update_speakers(&az, &el, 0.0);
-            self.last_pw_update = now;
+            if self.pw.update_speakers(&az, &el, 0.0).is_ok() {
+                self.tracker.mark_sent();
+                self.last_pw_update = now;
+            }
         }
     }
 }
@@ -492,8 +495,10 @@ async fn main() {
                                 let mut guard = st.lock().await;
                                 guard.tracker.recenter();
                                 let (az, el) = static_speakers_71();
-                                let radius = guard.config.speaker_radius;
-                                let _ = guard.pw.update_speakers(&az, &el, radius);
+                                if guard.pw.update_speakers(&az, &el, 0.0).is_ok() {
+                                    guard.tracker.mark_sent();
+                                }
+                                guard.last_pw_update = Instant::now() - Duration::from_secs(1);
                                 ControlResponse {
                                     ok: true,
                                     status: Some(guard.current_status()),

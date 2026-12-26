@@ -302,6 +302,7 @@ fn escape_spa_string(s: &str) -> String {
 
 struct ProfileCalibration {
     sofa_gain: f32,
+    right_trim: f32,
     low_shelf_db: f32,
     mid_cut_db: f32,
     high_cut_db: f32,
@@ -314,30 +315,33 @@ fn calibration_for_sofa(sofa_path: &Path) -> ProfileCalibration {
         .unwrap_or("")
         .to_ascii_lowercase();
     match stem.as_str() {
-        // SADIE II H20 is already diffuse-field flat (±0.4 dB 80Hz-8kHz) but stored ~+19 dB loud.
-        // PipeWire's plugin_sofa.c does not apply mysofa_loudness() to impl->gain, so calibrate explicitly.
+        // SADIE II H20 is diffuse-field flat (±0.4 dB) but stored ~+19 dB loud with +0.7 dB L>R ear asymmetry.
         "sadie_h20" => ProfileCalibration {
             sofa_gain: 0.115,
+            right_trim: 1.09,
             low_shelf_db: 1.0,
             mid_cut_db: 0.0,
             high_cut_db: 0.0,
         },
-        // IRCAM LISTEN 1002 is ~+5.5 dB loud with slight -2.5 dB bass rolloff below 200 Hz.
+        // IRCAM LISTEN 1002 is ~+5.5 dB loud with -2.5 dB bass rolloff and +0.5 dB L>R front asymmetry.
         "ircam_listen_1002" => ProfileCalibration {
             sofa_gain: 0.52,
+            right_trim: 1.06,
             low_shelf_db: 2.5,
             mid_cut_db: -0.5,
             high_cut_db: 0.0,
         },
-        // Raw MIT KEMAR is free-field (not diffuse-field equalized) with a +14-17 dB 2-4 kHz ear-canal peak.
+        // Raw MIT KEMAR is free-field symmetric (0.00 dB L/R) with a +14-17 dB 2-4 kHz ear-canal peak.
         "mit_kemar_normal" => ProfileCalibration {
             sofa_gain: 0.75,
+            right_trim: 1.00,
             low_shelf_db: 6.0,
             mid_cut_db: -12.0,
             high_cut_db: -5.0,
         },
         _ => ProfileCalibration {
             sofa_gain: 0.50,
+            right_trim: 1.00,
             low_shelf_db: 1.5,
             mid_cut_db: 0.0,
             high_cut_db: 0.0,
@@ -401,12 +405,12 @@ context.modules = [
 {nodes}                    {{ type = builtin label = bq_lowpass name = lfeLP control = {{ "Freq" = 120.0 "Q" = 0.707 }} }}
                     {{ type = builtin label = mixer name = mixL control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.85 "Gain 4" = 0.85 "Gain 5" = 0.85 "Gain 6" = 0.90 "Gain 7" = 0.90 "Gain 8" = 0.50 }} }}
                     {{ type = builtin label = mixer name = mixR control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.85 "Gain 4" = 0.85 "Gain 5" = 0.85 "Gain 6" = 0.90 "Gain 7" = 0.90 "Gain 8" = 0.50 }} }}
-                    {{ type = builtin label = delay name = erDelayL config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.015 }} }}
-                    {{ type = builtin label = delay name = erDelayR config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.021 }} }}
+                    {{ type = builtin label = delay name = erDelayL config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.017 }} }}
+                    {{ type = builtin label = delay name = erDelayR config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.019 }} }}
                     {{ type = builtin label = bq_lowpass name = erLpL control = {{ "Freq" = 2800.0 "Q" = 0.65 }} }}
                     {{ type = builtin label = bq_lowpass name = erLpR control = {{ "Freq" = 2800.0 "Q" = 0.65 }} }}
-                    {{ type = builtin label = mixer name = outMixL control = {{ "Gain 1" = 1.0 "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
-                    {{ type = builtin label = mixer name = outMixR control = {{ "Gain 1" = 1.0 "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
+                    {{ type = builtin label = mixer name = outMixL control = {{ "Gain 1" = 1.000 "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
+                    {{ type = builtin label = mixer name = outMixR control = {{ "Gain 1" = {r_trim:.3} "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
                     {{ type = builtin label = bq_lowshelf name = eqLowL control = {{ "Freq" = 150.0 "Q" = 0.707 "Gain" = {low_db:.2} }} }}
                     {{ type = builtin label = bq_lowshelf name = eqLowR control = {{ "Freq" = 150.0 "Q" = 0.707 "Gain" = {low_db:.2} }} }}
                     {{ type = builtin label = bq_peaking name = eqMidL control = {{ "Freq" = 2600.0 "Q" = 0.75 "Gain" = {mid_db:.2} }} }}
@@ -470,6 +474,7 @@ context.modules = [
     }}
 ]
 "#,
+        r_trim = cal.right_trim,
         low_db = cal.low_shelf_db,
         mid_db = cal.mid_cut_db,
         high_db = cal.high_cut_db,

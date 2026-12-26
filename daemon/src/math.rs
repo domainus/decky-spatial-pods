@@ -197,6 +197,8 @@ pub fn airpods_quat_to_ypr_deg(q: Quat) -> (f32, f32, f32) {
 #[derive(Debug, Clone)]
 pub struct HeadTrackerFilter {
     neutral_quat: Quat,
+    cal_accum: [f32; 4],
+    cal_count: u8,
     prev_raw_quat: Option<Quat>,
     neutral_yaw: f32,
     neutral_pitch: f32,
@@ -219,9 +221,13 @@ impl Default for HeadTrackerFilter {
 }
 
 impl HeadTrackerFilter {
+    const CALIBRATION_SAMPLES: u8 = 5;
+
     pub fn new() -> Self {
         Self {
             neutral_quat: Quat::IDENTITY,
+            cal_accum: [0.0; 4],
+            cal_count: 0,
             prev_raw_quat: None,
             neutral_yaw: 0.0,
             neutral_pitch: 0.0,
@@ -238,6 +244,8 @@ impl HeadTrackerFilter {
 
     pub fn recenter(&mut self) {
         self.initialized = false;
+        self.cal_accum = [0.0; 4];
+        self.cal_count = 0;
         self.prev_raw_quat = None;
         self.smooth_yaw = 0.0;
         self.smooth_pitch = 0.0;
@@ -245,12 +253,20 @@ impl HeadTrackerFilter {
         self.last_sent_yaw = 999.0;
     }
 
+    /// Record that the current smoothed pose was actually sent to PipeWire.
+    /// Keeping this separate from `update_*` ensures rate-limited ticks never swallow the final resting pose.
+    pub fn mark_sent(&mut self) {
+        self.last_sent_yaw = self.smooth_yaw;
+        self.last_sent_pitch = self.smooth_pitch;
+        self.last_sent_roll = self.smooth_roll;
+    }
+
     pub fn is_calibrated(&self) -> bool {
         self.initialized
     }
 
     /// Feed a raw quaternion (preferred, gimbal-lock-free) or fallback raw Euler degrees.
-    /// Returns (rel_yaw, rel_pitch, rel_roll, changed_enough).
+    /// Returns (rel_yaw, rel_pitch, rel_roll, needs_pw_update).
     pub fn update_quat(
         &mut self,
         raw_quat: Quat,
@@ -268,8 +284,22 @@ impl HeadTrackerFilter {
         self.prev_raw_quat = Some(q);
 
         if !self.initialized {
-            self.neutral_quat = q;
-            self.initialized = true;
+            self.cal_accum[0] += q.w;
+            self.cal_accum[1] += q.x;
+            self.cal_accum[2] += q.y;
+            self.cal_accum[3] += q.z;
+            self.cal_count += 1;
+            self.neutral_quat = Quat::new(
+                self.cal_accum[0],
+                self.cal_accum[1],
+                self.cal_accum[2],
+                self.cal_accum[3],
+            )
+            .normalize();
+            if self.cal_count >= Self::CALIBRATION_SAMPLES {
+                self.initialized = true;
+            }
+            return (0.0, 0.0, 0.0, self.cal_count == 1);
         } else if let Some(tau) = auto_recenter_secs {
             if tau > 0.25 && dt_secs > 0.0 {
                 let alpha = 1.0 - (-dt_secs / tau).exp();
@@ -351,14 +381,8 @@ impl HeadTrackerFilter {
             .max((self.smooth_pitch - self.last_sent_pitch).abs())
             .max((self.smooth_roll - self.last_sent_roll).abs());
 
-        let changed = delta >= DEADBAND_DEG;
-        if changed {
-            self.last_sent_yaw = self.smooth_yaw;
-            self.last_sent_pitch = self.smooth_pitch;
-            self.last_sent_roll = self.smooth_roll;
-        }
-
-        (self.smooth_yaw, self.smooth_pitch, self.smooth_roll, changed)
+        let needs_update = delta >= DEADBAND_DEG;
+        (self.smooth_yaw, self.smooth_pitch, self.smooth_roll, needs_update)
     }
 }
 
@@ -423,7 +447,9 @@ mod tests {
         let q_turned = q_world_turn.mul(q_neutral).normalize();
 
         let mut f = HeadTrackerFilter::new();
-        f.update_quat(q_neutral, 0.02, None, false, false);
+        for _ in 0..HeadTrackerFilter::CALIBRATION_SAMPLES {
+            f.update_quat(q_neutral, 0.02, None, false, false);
+        }
         let mut yaw = 0.0;
         let mut pitch = 0.0;
         let mut roll = 0.0;
