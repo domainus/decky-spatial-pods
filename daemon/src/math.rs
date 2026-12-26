@@ -272,7 +272,10 @@ impl HeadTrackerFilter {
             }
         }
 
-        let mut q_rel = self.neutral_quat.conjugate().mul(q).normalize();
+        // Compute rotation in the gravity-aligned WORLD frame (q_raw * q_neutral^-1),
+        // NOT the tilted ear-canal local frame, so turning your head horizontally yields pure yaw
+        // regardless of how the earbuds sit in your ears.
+        let mut q_rel = q.mul(self.neutral_quat.conjugate()).normalize();
         if q_rel.w < 0.0 {
             q_rel = q_rel.negate();
         }
@@ -404,5 +407,27 @@ mod tests {
             y = ny;
         }
         assert!(y.abs() < 1.0, "expected drift near 0, got {y}");
+    }
+
+    #[test]
+    fn tilted_earbud_world_yaw_produces_pure_yaw() {
+        // Earbud sitting tilted 40° in ear canal at neutral
+        let q_neutral = Quat::new(0.85, 0.35, 0.15, -0.36).normalize();
+        // Pure +30° horizontal turn around AirPods world +Y up axis
+        let half = 30.0f32.to_radians() * 0.5;
+        let q_world_turn = Quat::new(half.cos(), 0.0, half.sin(), 0.0);
+        let q_turned = q_world_turn.mul(q_neutral).normalize();
+
+        let mut f = HeadTrackerFilter::new();
+        f.update_quat(q_neutral, 0.02, None, false, false);
+        let mut yaw = 0.0;
+        let mut pitch = 0.0;
+        for _ in 0..20 {
+            let (y, p, _, _) = f.update_quat(q_turned, 0.02, None, false, false);
+            yaw = y;
+            pitch = p;
+        }
+        assert!((yaw - 30.0).abs() < 0.5, "expected ~30° pure yaw, got yaw={yaw} pitch={pitch}");
+        assert!(pitch.abs() < 0.5, "expected ~0° pitch, got pitch={pitch}");
     }
 }

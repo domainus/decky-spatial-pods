@@ -12,12 +12,12 @@ import decky
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "mode": "off",
-    "hrtf_profile": "mit_kemar_normal",
+    "hrtf_profile": "sadie_h20",
     "anchor": "fixed_screen",
     "auto_recenter_secs": 8.0,
     "tracking_gain": 1.0,
     "speaker_radius": 2.5,
-    "room_ambience": 0.35,
+    "room_ambience": 0.10,
     "invert_yaw": False,
     "invert_pitch": False,
     "imu_source": "auto",

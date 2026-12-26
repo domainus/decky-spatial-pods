@@ -66,12 +66,12 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             mode: SpatialMode::Off,
-            hrtf_profile: "mit_kemar_normal".to_string(),
+            hrtf_profile: "sadie_h20".to_string(),
             anchor: TrackingAnchor::FixedScreen,
             auto_recenter_secs: 8.0,
             tracking_gain: 1.0,
             speaker_radius: 2.5,
-            room_ambience: 0.35,
+            room_ambience: 0.10,
             invert_yaw: false,
             invert_pitch: false,
             imu_source: ImuSourceMode::Auto,

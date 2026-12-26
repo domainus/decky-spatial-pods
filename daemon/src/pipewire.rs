@@ -257,6 +257,51 @@ fn escape_spa_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+struct ProfileCalibration {
+    sofa_gain: f32,
+    low_shelf_db: f32,
+    mid_cut_db: f32,
+    high_cut_db: f32,
+}
+
+fn calibration_for_sofa(sofa_path: &Path) -> ProfileCalibration {
+    let stem = sofa_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match stem.as_str() {
+        // SADIE II H20 is already diffuse-field flat (±0.4 dB 80Hz-8kHz) but stored ~+19 dB loud.
+        // PipeWire's plugin_sofa.c does not apply mysofa_loudness() to impl->gain, so calibrate explicitly.
+        "sadie_h20" => ProfileCalibration {
+            sofa_gain: 0.115,
+            low_shelf_db: 1.0,
+            mid_cut_db: 0.0,
+            high_cut_db: 0.0,
+        },
+        // IRCAM LISTEN 1002 is ~+5.5 dB loud with slight -2.5 dB bass rolloff below 200 Hz.
+        "ircam_listen_1002" => ProfileCalibration {
+            sofa_gain: 0.52,
+            low_shelf_db: 2.5,
+            mid_cut_db: -0.5,
+            high_cut_db: 0.0,
+        },
+        // Raw MIT KEMAR is free-field (not diffuse-field equalized) with a +14-17 dB 2-4 kHz ear-canal peak.
+        "mit_kemar_normal" => ProfileCalibration {
+            sofa_gain: 0.75,
+            low_shelf_db: 6.0,
+            mid_cut_db: -12.0,
+            high_cut_db: -5.0,
+        },
+        _ => ProfileCalibration {
+            sofa_gain: 0.50,
+            low_shelf_db: 1.5,
+            mid_cut_db: 0.0,
+            high_cut_db: 0.0,
+        },
+    }
+}
+
 pub fn build_filter_chain_conf(
     sofa_path: &Path,
     target_sink: Option<&str>,
@@ -264,18 +309,20 @@ pub fn build_filter_chain_conf(
     room_ambience: f32,
 ) -> String {
     let sofa = escape_spa_string(&sofa_path.to_string_lossy());
+    let cal = calibration_for_sofa(sofa_path);
     let r = radius.clamp(0.5, 10.0);
     let amb = room_ambience.clamp(0.0, 1.0);
-    // Asymmetric early reflections (cross-ear stronger than same-ear) externalize anechoic HRTFs
-    let er_cross = 0.24 * amb;
-    let er_same = 0.10 * amb;
+    // Subtle cross-ear early reflections for natural out-of-head externalization without comb-echo
+    let er_cross = 0.16 * amb;
+    let er_same = 0.06 * amb;
     let names = ["spFL", "spFR", "spFC", "spRL", "spRR", "spSL", "spSR"];
 
     let mut nodes = String::new();
     for (idx, name) in names.iter().enumerate() {
         let (az, el) = BASE_SPEAKERS_71[idx];
         nodes.push_str(&format!(
-            "                    {{ type = sofa label = spatializer name = {name} config = {{ filename = \"{sofa}\" blocksize = 64 tailsize = 512 normalize = true gain = 0.72 }} control = {{ \"Azimuth\" = {az:.2} \"Elevation\" = {el:.2} \"Radius\" = {r:.2} }} }}\n"
+            "                    {{ type = sofa label = spatializer name = {name} config = {{ filename = \"{sofa}\" blocksize = 64 tailsize = 512 gain = {gain:.4} }} control = {{ \"Azimuth\" = {az:.2} \"Elevation\" = {el:.2} \"Radius\" = {r:.2} }} }}\n",
+            gain = cal.sofa_gain,
         ));
     }
 
@@ -309,16 +356,20 @@ context.modules = [
             filter.graph = {{
                 nodes = [
 {nodes}                    {{ type = builtin label = bq_lowpass name = lfeLP control = {{ "Freq" = 120.0 "Q" = 0.707 }} }}
-                    {{ type = builtin label = mixer name = mixL control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.90 "Gain 4" = 0.92 "Gain 5" = 0.92 "Gain 6" = 0.95 "Gain 7" = 0.95 "Gain 8" = 0.55 }} }}
-                    {{ type = builtin label = mixer name = mixR control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.90 "Gain 4" = 0.92 "Gain 5" = 0.92 "Gain 6" = 0.95 "Gain 7" = 0.95 "Gain 8" = 0.55 }} }}
-                    {{ type = builtin label = delay name = erDelayL config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.013 }} }}
-                    {{ type = builtin label = delay name = erDelayR config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.017 }} }}
-                    {{ type = builtin label = bq_lowpass name = erLpL control = {{ "Freq" = 3800.0 "Q" = 0.65 }} }}
-                    {{ type = builtin label = bq_lowpass name = erLpR control = {{ "Freq" = 3800.0 "Q" = 0.65 }} }}
+                    {{ type = builtin label = mixer name = mixL control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.85 "Gain 4" = 0.85 "Gain 5" = 0.85 "Gain 6" = 0.90 "Gain 7" = 0.90 "Gain 8" = 0.50 }} }}
+                    {{ type = builtin label = mixer name = mixR control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.85 "Gain 4" = 0.85 "Gain 5" = 0.85 "Gain 6" = 0.90 "Gain 7" = 0.90 "Gain 8" = 0.50 }} }}
+                    {{ type = builtin label = delay name = erDelayL config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.015 }} }}
+                    {{ type = builtin label = delay name = erDelayR config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.021 }} }}
+                    {{ type = builtin label = bq_lowpass name = erLpL control = {{ "Freq" = 2800.0 "Q" = 0.65 }} }}
+                    {{ type = builtin label = bq_lowpass name = erLpR control = {{ "Freq" = 2800.0 "Q" = 0.65 }} }}
                     {{ type = builtin label = mixer name = outMixL control = {{ "Gain 1" = 1.0 "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
                     {{ type = builtin label = mixer name = outMixR control = {{ "Gain 1" = 1.0 "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
-                    {{ type = builtin label = bq_lowshelf name = warmL control = {{ "Freq" = 110.0 "Q" = 0.707 "Gain" = 2.0 }} }}
-                    {{ type = builtin label = bq_lowshelf name = warmR control = {{ "Freq" = 110.0 "Q" = 0.707 "Gain" = 2.0 }} }}
+                    {{ type = builtin label = bq_lowshelf name = eqLowL control = {{ "Freq" = 150.0 "Q" = 0.707 "Gain" = {low_db:.2} }} }}
+                    {{ type = builtin label = bq_lowshelf name = eqLowR control = {{ "Freq" = 150.0 "Q" = 0.707 "Gain" = {low_db:.2} }} }}
+                    {{ type = builtin label = bq_peaking name = eqMidL control = {{ "Freq" = 2600.0 "Q" = 0.75 "Gain" = {mid_db:.2} }} }}
+                    {{ type = builtin label = bq_peaking name = eqMidR control = {{ "Freq" = 2600.0 "Q" = 0.75 "Gain" = {mid_db:.2} }} }}
+                    {{ type = builtin label = bq_highshelf name = eqHighL control = {{ "Freq" = 7500.0 "Q" = 0.707 "Gain" = {high_db:.2} }} }}
+                    {{ type = builtin label = bq_highshelf name = eqHighR control = {{ "Freq" = 7500.0 "Q" = 0.707 "Gain" = {high_db:.2} }} }}
                 ]
                 links = [
                     {{ output = "spFL:Out L" input = "mixL:In 1" }}
@@ -347,21 +398,23 @@ context.modules = [
                     {{ output = "erLpR:Out"  input = "outMixL:In 3" }}
                     {{ output = "erLpR:Out"  input = "outMixR:In 2" }}
                     {{ output = "erLpL:Out"  input = "outMixR:In 3" }}
-                    {{ output = "outMixL:Out" input = "warmL:In" }}
-                    {{ output = "outMixR:Out" input = "warmR:In" }}
+                    {{ output = "outMixL:Out" input = "eqLowL:In" }}
+                    {{ output = "outMixR:Out" input = "eqLowR:In" }}
+                    {{ output = "eqLowL:Out"  input = "eqMidL:In" }}
+                    {{ output = "eqLowR:Out"  input = "eqMidR:In" }}
+                    {{ output = "eqMidL:Out"  input = "eqHighL:In" }}
+                    {{ output = "eqMidR:Out"  input = "eqHighR:In" }}
                 ]
                 inputs  = [ "spFL:In" "spFR:In" "spFC:In" "lfeLP:In" "spRL:In" "spRR:In" "spSL:In" "spSR:In" ]
-                outputs = [ "warmL:Out" "warmR:Out" ]
+                outputs = [ "eqHighL:Out" "eqHighR:Out" ]
             }}
             capture.props = {{
-                node.name             = "{VIRTUAL_SINK_NAME}"
-                media.class           = "Audio/Sink"
-                audio.channels        = 8
-                audio.position        = [ FL FR FC LFE RL RR SL SR ]
-                node.latency          = "128/48000"
-                channelmix.upmix      = true
-                channelmix.upmix-method = "psd"
-                channelmix.lfe-cutoff = 150
+                node.name        = "{VIRTUAL_SINK_NAME}"
+                media.class      = "Audio/Sink"
+                audio.channels   = 8
+                audio.position   = [ FL FR FC LFE RL RR SL SR ]
+                node.latency     = "128/48000"
+                channelmix.upmix = false
             }}
             playback.props = {{
                 node.name      = "spatialpods_output"
@@ -373,7 +426,10 @@ context.modules = [
         }}
     }}
 ]
-"#
+"#,
+        low_db = cal.low_shelf_db,
+        mid_db = cal.mid_cut_db,
+        high_db = cal.high_cut_db,
     )
 }
 

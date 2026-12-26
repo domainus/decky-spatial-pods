@@ -196,6 +196,7 @@ pub fn decode_aap_head_tracking_quat(packet: &[u8]) -> Option<Quat> {
 }
 
 /// Decode an AAP 0x17 head-tracking packet into (yaw_deg, pitch_deg, roll_deg).
+#[allow(dead_code)]
 pub fn decode_aap_head_tracking(packet: &[u8]) -> Option<(f32, f32, f32)> {
     let q = decode_aap_head_tracking_quat(packet)?;
     Some(crate::math::airpods_quat_to_ypr_deg(q))
