@@ -6,6 +6,7 @@ import pwd
 import re
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -687,7 +688,35 @@ class Plugin:
         return (nums[0], nums[1], nums[2])
 
     @staticmethod
-    def _http_get_bytes(url: str, timeout: float = 20.0) -> bytes:
+    def _ssl_context() -> ssl.SSLContext:
+        """Build a verified SSL context that works inside Decky's frozen PyInstaller Python on SteamOS."""
+        ctx = ssl.create_default_context()
+        # Decky's bundled OpenSSL often points at /usr/lib/ssl, which is absent on SteamOS.
+        # Load certifi (bundled by Decky) plus standard Linux system CA bundles if present.
+        try:
+            import certifi  # type: ignore
+
+            ca = certifi.where()
+            if ca and os.path.isfile(ca):
+                ctx.load_verify_locations(cafile=ca)
+        except Exception:
+            pass
+        for ca_path in (
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+        ):
+            if os.path.isfile(ca_path):
+                try:
+                    ctx.load_verify_locations(cafile=ca_path)
+                    break
+                except Exception:
+                    pass
+        return ctx
+
+    @classmethod
+    def _http_get_bytes(cls, url: str, timeout: float = 20.0) -> bytes:
         req = urllib.request.Request(
             url,
             headers={
@@ -695,8 +724,33 @@ class Plugin:
                 "Accept": "application/vnd.github+json, application/octet-stream, */*",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=cls._ssl_context()) as resp:
+                return resp.read()
+        except Exception as primary_exc:
+            # Fallback to system curl (uses OS libcurl + CA store directly) if frozen Python TLS fails.
+            curl_bin = shutil.which("curl")
+            if not curl_bin:
+                raise primary_exc
+            proc = subprocess.run(
+                [
+                    curl_bin,
+                    "-fsSL",
+                    "--max-time",
+                    str(max(5, int(timeout))),
+                    "-A",
+                    UPDATE_USER_AGENT,
+                    "-H",
+                    "Accept: application/vnd.github+json, application/octet-stream, */*",
+                    url,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+            err_tail = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"{primary_exc} (curl fallback failed: {err_tail or proc.returncode})") from primary_exc
 
     @staticmethod
     def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
@@ -827,6 +881,11 @@ class Plugin:
                         app_dest / "millennium" / "daemon.py",
                     )
                     (app_dest / "millennium" / "daemon.py").chmod(0o755)
+                if (app_src / "scripts").is_dir():
+                    shutil.copytree(app_src / "scripts", app_dest / "scripts", dirs_exist_ok=True)
+                    recenter_dst = app_dest / "scripts" / "recenter.sh"
+                    if recenter_dst.is_file():
+                        recenter_dst.chmod(0o755)
                 if (app_src / "assets").is_dir():
                     shutil.copytree(app_src / "assets", app_dest / "assets", dirs_exist_ok=True)
 
@@ -884,14 +943,31 @@ class Plugin:
                     continue
                 dest = self._plugin_dir / item.name
                 if item.is_dir():
+                    if item.name == "dist" and dest.is_dir():
+                        shutil.rmtree(dest, ignore_errors=True)
                     shutil.copytree(item, dest, dirs_exist_ok=True)
                 else:
                     shutil.copy2(item, dest)
             self._start_daemon()
+            # Trigger a clean asynchronous Decky reload so the updated main.py + dist/index.js load automatically.
+            if os.geteuid() == 0 and shutil.which("systemctl"):
+                subprocess.Popen(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        "sleep 1.2 && systemctl restart plugin_loader.service",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                hint = f"Updated to v{info.get('latest_version')}! Reloading Decky Loader…"
+            else:
+                hint = f"Updated to v{info.get('latest_version')}! Reload SpatialPods or restart Decky to load the updated UI."
             return {
                 "ok": True,
                 "updated_to": info.get("latest_version"),
-                "restart_hint": "Updated! Reload SpatialPods or restart Decky to load the updated UI.",
+                "restart_hint": hint,
             }
         finally:
             if tmp_dir.exists():
