@@ -130,6 +130,7 @@ impl RuntimeState {
             &sofa_path,
             target_sink.as_deref(),
             self.config.speaker_radius,
+            self.config.room_ambience,
         ) {
             Ok(_) => {
                 self.last_error = None;
@@ -254,25 +255,33 @@ impl RuntimeState {
             self.sample_window_start = now;
         }
 
-        let raw_yaw = if self.config.invert_yaw {
-            -sample.yaw_deg
-        } else {
-            sample.yaw_deg
-        };
-        let raw_pitch = if self.config.invert_pitch {
-            -sample.pitch_deg
-        } else {
-            sample.pitch_deg
-        };
-
         let auto_tau = match self.config.anchor {
             TrackingAnchor::AutoRecenter => Some(self.config.auto_recenter_secs),
             TrackingAnchor::FixedScreen => None,
         };
 
-        let (yaw, pitch, roll, changed) =
+        let (yaw, pitch, roll, changed) = if let Some(q) = sample.quat {
+            self.tracker.update_quat(
+                q,
+                dt,
+                auto_tau,
+                self.config.invert_yaw,
+                self.config.invert_pitch,
+            )
+        } else {
+            let raw_yaw = if self.config.invert_yaw {
+                -sample.yaw_deg
+            } else {
+                sample.yaw_deg
+            };
+            let raw_pitch = if self.config.invert_pitch {
+                -sample.pitch_deg
+            } else {
+                sample.pitch_deg
+            };
             self.tracker
-                .update(raw_yaw, raw_pitch, sample.roll_deg, dt, auto_tau);
+                .update(raw_yaw, raw_pitch, sample.roll_deg, dt, auto_tau)
+        };
 
         self.pose.yaw_deg = yaw;
         self.pose.pitch_deg = pitch;
@@ -508,7 +517,7 @@ fn run_smoke_test(assets_dir: &PathBuf) {
     println!("Smoke testing PipeWire SOFA engine with {}", sofa.display());
     let mut pw = PipeWireEngine::new();
     let node_id = pw
-        .ensure_started(sofa, None, 2.0)
+        .ensure_started(sofa, None, 2.5, 0.35)
         .expect("failed to start PipeWire 7.1 SOFA virtual sink");
     println!("Virtual 7.1 sink active (node_id={node_id})");
 

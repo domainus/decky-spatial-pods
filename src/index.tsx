@@ -23,6 +23,7 @@ interface DaemonConfig {
   auto_recenter_secs: number;
   tracking_gain: number;
   speaker_radius: number;
+  room_ambience: number;
   invert_yaw: boolean;
   invert_pitch: boolean;
   imu_source: ImuSourceMode;
@@ -215,6 +216,22 @@ function Content() {
               rgOptions={profileOptions}
               selectedOption={cfg.hrtf_profile}
               onChange={(opt) => void updateConfig({ hrtf_profile: opt.data })}
+            />
+          </PanelSectionRow>
+        )}
+
+        {mode !== "off" && cfg && (
+          <PanelSectionRow>
+            <SliderField
+              label="Room Ambience"
+              description="Virtual room reflections for out-of-head externalization"
+              value={Math.round((cfg.room_ambience ?? 0.35) * 100)}
+              min={0}
+              max={100}
+              step={5}
+              showValue
+              valueSuffix="%"
+              onChange={(val) => void updateConfig({ room_ambience: val / 100 })}
             />
           </PanelSectionRow>
         )}

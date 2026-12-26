@@ -78,6 +78,7 @@ pub struct PipeWireEngine {
     bridge: Option<PwParamClient>,
     active_sofa: Option<PathBuf>,
     active_target_sink: Option<String>,
+    active_ambience_pct: i32,
     previous_default_sink: Option<String>,
     conf_path: PathBuf,
 }
@@ -92,6 +93,7 @@ impl PipeWireEngine {
             bridge: PwParamClient::connect(VIRTUAL_SINK_NAME),
             active_sofa: None,
             active_target_sink: None,
+            active_ambience_pct: -1,
             previous_default_sink: None,
             conf_path,
         }
@@ -122,11 +124,14 @@ impl PipeWireEngine {
         sofa_path: &Path,
         target_sink: Option<&str>,
         radius: f32,
+        room_ambience: f32,
     ) -> Result<u32, String> {
         let desired_target = target_sink.map(|s| s.to_string());
+        let ambience_pct = (room_ambience.clamp(0.0, 1.0) * 100.0).round() as i32;
         let same_config = self.is_active()
             && self.active_sofa.as_deref() == Some(sofa_path)
-            && self.active_target_sink == desired_target;
+            && self.active_target_sink == desired_target
+            && self.active_ambience_pct == ambience_pct;
 
         if same_config {
             return Ok(self.node_id());
@@ -143,7 +148,7 @@ impl PipeWireEngine {
 
         self.stop_process_only();
 
-        let conf = build_filter_chain_conf(sofa_path, target_sink, radius);
+        let conf = build_filter_chain_conf(sofa_path, target_sink, radius, room_ambience);
         std::fs::write(&self.conf_path, conf)
             .map_err(|e| format!("failed to write filter-chain config: {e}"))?;
 
@@ -175,6 +180,7 @@ impl PipeWireEngine {
         self.child = Some(child);
         self.active_sofa = Some(sofa_path.to_path_buf());
         self.active_target_sink = desired_target;
+        self.active_ambience_pct = ambience_pct;
 
         if self.bridge.is_none() || !self.bridge.as_ref().unwrap().is_connected() {
             self.bridge = PwParamClient::connect(VIRTUAL_SINK_NAME);
@@ -251,16 +257,25 @@ fn escape_spa_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-pub fn build_filter_chain_conf(sofa_path: &Path, target_sink: Option<&str>, radius: f32) -> String {
+pub fn build_filter_chain_conf(
+    sofa_path: &Path,
+    target_sink: Option<&str>,
+    radius: f32,
+    room_ambience: f32,
+) -> String {
     let sofa = escape_spa_string(&sofa_path.to_string_lossy());
     let r = radius.clamp(0.5, 10.0);
+    let amb = room_ambience.clamp(0.0, 1.0);
+    // Asymmetric early reflections (cross-ear stronger than same-ear) externalize anechoic HRTFs
+    let er_cross = 0.24 * amb;
+    let er_same = 0.10 * amb;
     let names = ["spFL", "spFR", "spFC", "spRL", "spRR", "spSL", "spSR"];
 
     let mut nodes = String::new();
     for (idx, name) in names.iter().enumerate() {
         let (az, el) = BASE_SPEAKERS_71[idx];
         nodes.push_str(&format!(
-            "                    {{ type = sofa label = spatializer name = {name} config = {{ filename = \"{sofa}\" }} control = {{ \"Azimuth\" = {az:.2} \"Elevation\" = {el:.2} \"Radius\" = {r:.2} }} }}\n"
+            "                    {{ type = sofa label = spatializer name = {name} config = {{ filename = \"{sofa}\" blocksize = 64 tailsize = 512 normalize = true gain = 0.72 }} control = {{ \"Azimuth\" = {az:.2} \"Elevation\" = {el:.2} \"Radius\" = {r:.2} }} }}\n"
         ));
     }
 
@@ -294,8 +309,16 @@ context.modules = [
             filter.graph = {{
                 nodes = [
 {nodes}                    {{ type = builtin label = bq_lowpass name = lfeLP control = {{ "Freq" = 120.0 "Q" = 0.707 }} }}
-                    {{ type = builtin label = mixer name = mixL control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.85 "Gain 4" = 0.85 "Gain 5" = 0.85 "Gain 6" = 0.85 "Gain 7" = 0.85 "Gain 8" = 0.5 }} }}
-                    {{ type = builtin label = mixer name = mixR control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.85 "Gain 4" = 0.85 "Gain 5" = 0.85 "Gain 6" = 0.85 "Gain 7" = 0.85 "Gain 8" = 0.5 }} }}
+                    {{ type = builtin label = mixer name = mixL control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.90 "Gain 4" = 0.92 "Gain 5" = 0.92 "Gain 6" = 0.95 "Gain 7" = 0.95 "Gain 8" = 0.55 }} }}
+                    {{ type = builtin label = mixer name = mixR control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.90 "Gain 4" = 0.92 "Gain 5" = 0.92 "Gain 6" = 0.95 "Gain 7" = 0.95 "Gain 8" = 0.55 }} }}
+                    {{ type = builtin label = delay name = erDelayL config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.013 }} }}
+                    {{ type = builtin label = delay name = erDelayR config = {{ max-delay = 0.05 }} control = {{ "Delay (s)" = 0.017 }} }}
+                    {{ type = builtin label = bq_lowpass name = erLpL control = {{ "Freq" = 3800.0 "Q" = 0.65 }} }}
+                    {{ type = builtin label = bq_lowpass name = erLpR control = {{ "Freq" = 3800.0 "Q" = 0.65 }} }}
+                    {{ type = builtin label = mixer name = outMixL control = {{ "Gain 1" = 1.0 "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
+                    {{ type = builtin label = mixer name = outMixR control = {{ "Gain 1" = 1.0 "Gain 2" = {er_same:.3} "Gain 3" = {er_cross:.3} }} }}
+                    {{ type = builtin label = bq_lowshelf name = warmL control = {{ "Freq" = 110.0 "Q" = 0.707 "Gain" = 2.0 }} }}
+                    {{ type = builtin label = bq_lowshelf name = warmR control = {{ "Freq" = 110.0 "Q" = 0.707 "Gain" = 2.0 }} }}
                 ]
                 links = [
                     {{ output = "spFL:Out L" input = "mixL:In 1" }}
@@ -314,21 +337,38 @@ context.modules = [
                     {{ output = "spSR:Out R" input = "mixR:In 7" }}
                     {{ output = "lfeLP:Out"  input = "mixL:In 8" }}
                     {{ output = "lfeLP:Out"  input = "mixR:In 8" }}
+                    {{ output = "mixL:Out"   input = "outMixL:In 1" }}
+                    {{ output = "mixR:Out"   input = "outMixR:In 1" }}
+                    {{ output = "mixL:Out"   input = "erDelayL:In" }}
+                    {{ output = "mixR:Out"   input = "erDelayR:In" }}
+                    {{ output = "erDelayL:Out" input = "erLpL:In" }}
+                    {{ output = "erDelayR:Out" input = "erLpR:In" }}
+                    {{ output = "erLpL:Out"  input = "outMixL:In 2" }}
+                    {{ output = "erLpR:Out"  input = "outMixL:In 3" }}
+                    {{ output = "erLpR:Out"  input = "outMixR:In 2" }}
+                    {{ output = "erLpL:Out"  input = "outMixR:In 3" }}
+                    {{ output = "outMixL:Out" input = "warmL:In" }}
+                    {{ output = "outMixR:Out" input = "warmR:In" }}
                 ]
                 inputs  = [ "spFL:In" "spFR:In" "spFC:In" "lfeLP:In" "spRL:In" "spRR:In" "spSL:In" "spSR:In" ]
-                outputs = [ "mixL:Out" "mixR:Out" ]
+                outputs = [ "warmL:Out" "warmR:Out" ]
             }}
             capture.props = {{
-                node.name      = "{VIRTUAL_SINK_NAME}"
-                media.class    = "Audio/Sink"
-                audio.channels = 8
-                audio.position = [ FL FR FC LFE RL RR SL SR ]
+                node.name             = "{VIRTUAL_SINK_NAME}"
+                media.class           = "Audio/Sink"
+                audio.channels        = 8
+                audio.position        = [ FL FR FC LFE RL RR SL SR ]
+                node.latency          = "128/48000"
+                channelmix.upmix      = true
+                channelmix.upmix-method = "psd"
+                channelmix.lfe-cutoff = 150
             }}
             playback.props = {{
                 node.name      = "spatialpods_output"
                 node.passive   = true
                 audio.channels = 2
                 audio.position = [ FL FR ]
+                node.latency   = "128/48000"
 {target_prop}            }}
         }}
     }}

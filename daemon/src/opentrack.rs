@@ -27,9 +27,10 @@ pub async fn run_opentrack_listener(port: u16, tx: mpsc::Sender<ImuSample>) {
         if yaw.is_finite() && pitch.is_finite() && roll.is_finite() {
             let _ = tx
                 .send(ImuSample {
-                    yaw_deg: yaw,
-                    pitch_deg: pitch,
+                    yaw_deg: -yaw,
+                    pitch_deg: -pitch,
                     roll_deg: roll,
+                    quat: None,
                     source: "opentrack_udp",
                 })
                 .await;

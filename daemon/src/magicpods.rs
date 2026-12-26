@@ -9,6 +9,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::aap_l2cap::ImuSample;
 use crate::config::ActiveDevice;
+use crate::math::Quat;
 
 pub const MAGICPODS_WS_URL: &str = "ws://127.0.0.1:2020/";
 
@@ -64,12 +65,32 @@ pub fn spawn_magicpods_imu_listener(tx: mpsc::Sender<ImuSample>) {
             let yaw = f32::from_le_bytes(buf[8..12].try_into().unwrap());
             let pitch = f32::from_le_bytes(buf[12..16].try_into().unwrap());
             let roll = f32::from_le_bytes(buf[16..20].try_into().unwrap());
+            let quat = if n >= 36 {
+                let qw = f32::from_le_bytes(buf[20..24].try_into().unwrap());
+                let qx = f32::from_le_bytes(buf[24..28].try_into().unwrap());
+                let qy = f32::from_le_bytes(buf[28..32].try_into().unwrap());
+                let qz = f32::from_le_bytes(buf[32..36].try_into().unwrap());
+                let len_sq = qw * qw + qx * qx + qy * qy + qz * qz;
+                if qw.is_finite()
+                    && qx.is_finite()
+                    && qy.is_finite()
+                    && qz.is_finite()
+                    && len_sq > 0.1
+                {
+                    Some(Quat::new(qw, qx, qy, qz).normalize())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if yaw.is_finite() && pitch.is_finite() && roll.is_finite() {
                 let _ = tx
                     .send(ImuSample {
-                        yaw_deg: yaw,
-                        pitch_deg: pitch,
+                        yaw_deg: -yaw,
+                        pitch_deg: -pitch,
                         roll_deg: roll,
+                        quat,
                         source: "magicpods_core",
                     })
                     .await;

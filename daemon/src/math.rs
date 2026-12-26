@@ -167,8 +167,32 @@ pub fn static_speakers_71() -> ([f32; 7], [f32; 7]) {
     (az, el)
 }
 
+/// Decompose an AirPods Y-up relative quaternion into head-centered (yaw, pitch, roll) degrees:
+/// +yaw = turning head LEFT (anchors front speakers to the RIGHT)
+/// +pitch = tilting head UP (anchors front speakers DOWN)
+/// +roll = tilting right ear DOWN
+pub fn airpods_quat_to_ypr_deg(q: Quat) -> (f32, f32, f32) {
+    let qx = q.x as f64;
+    let qy = q.y as f64;
+    let qz = q.z as f64;
+    let qw = q.w as f64;
+
+    let r02 = 2.0 * (qx * qz + qy * qw);
+    let r22 = 1.0 - 2.0 * (qx * qx + qy * qy);
+    let r12 = 2.0 * (qy * qz - qx * qw);
+    let r10 = 2.0 * (qx * qy + qz * qw);
+    let r11 = 1.0 - 2.0 * (qx * qx + qz * qz);
+
+    let yaw = r02.atan2(r22).to_degrees() as f32;
+    let roll = (-r12).clamp(-1.0, 1.0).asin().to_degrees() as f32;
+    let pitch = r10.atan2(r11).to_degrees() as f32;
+    (yaw, pitch, roll)
+}
+
 #[derive(Debug, Clone)]
 pub struct HeadTrackerFilter {
+    neutral_quat: Quat,
+    prev_raw_quat: Option<Quat>,
     neutral_yaw: f32,
     neutral_pitch: f32,
     neutral_roll: f32,
@@ -192,6 +216,8 @@ impl Default for HeadTrackerFilter {
 impl HeadTrackerFilter {
     pub fn new() -> Self {
         Self {
+            neutral_quat: Quat::IDENTITY,
+            prev_raw_quat: None,
             neutral_yaw: 0.0,
             neutral_pitch: 0.0,
             neutral_roll: 0.0,
@@ -207,6 +233,7 @@ impl HeadTrackerFilter {
 
     pub fn recenter(&mut self) {
         self.initialized = false;
+        self.prev_raw_quat = None;
         self.smooth_yaw = 0.0;
         self.smooth_pitch = 0.0;
         self.smooth_roll = 0.0;
@@ -217,7 +244,50 @@ impl HeadTrackerFilter {
         self.initialized
     }
 
-    /// Feed a raw pose sample in degrees. Returns (rel_yaw, rel_pitch, rel_roll, changed_enough).
+    /// Feed a raw quaternion (preferred, gimbal-lock-free) or fallback raw Euler degrees.
+    /// Returns (rel_yaw, rel_pitch, rel_roll, changed_enough).
+    pub fn update_quat(
+        &mut self,
+        raw_quat: Quat,
+        dt_secs: f32,
+        auto_recenter_secs: Option<f32>,
+        invert_yaw: bool,
+        invert_pitch: bool,
+    ) -> (f32, f32, f32, bool) {
+        let mut q = raw_quat.normalize();
+        if let Some(prev) = self.prev_raw_quat {
+            if q.dot(prev) < 0.0 {
+                q = q.negate();
+            }
+        }
+        self.prev_raw_quat = Some(q);
+
+        if !self.initialized {
+            self.neutral_quat = q;
+            self.initialized = true;
+        } else if let Some(tau) = auto_recenter_secs {
+            if tau > 0.25 && dt_secs > 0.0 {
+                let alpha = 1.0 - (-dt_secs / tau).exp();
+                self.neutral_quat = self.neutral_quat.slerp(q, alpha);
+            }
+        }
+
+        let mut q_rel = self.neutral_quat.conjugate().mul(q).normalize();
+        if q_rel.w < 0.0 {
+            q_rel = q_rel.negate();
+        }
+        let (mut rel_yaw, mut rel_pitch, rel_roll) = airpods_quat_to_ypr_deg(q_rel);
+        if invert_yaw {
+            rel_yaw = -rel_yaw;
+        }
+        if invert_pitch {
+            rel_pitch = -rel_pitch;
+        }
+        self.apply_smoothing(rel_yaw, rel_pitch, rel_roll, dt_secs)
+    }
+
+    /// Feed a raw Euler pose sample in degrees (for OpenTrack UDP or quat-less sources).
+    /// Returns (rel_yaw, rel_pitch, rel_roll, changed_enough).
     pub fn update(
         &mut self,
         raw_yaw: f32,
@@ -240,22 +310,35 @@ impl HeadTrackerFilter {
             }
         }
 
-        let rel_yaw = wrap_deg(raw_yaw - self.neutral_yaw).clamp(-180.0, 180.0);
-        let rel_pitch = wrap_deg(raw_pitch - self.neutral_pitch).clamp(-85.0, 85.0);
-        let rel_roll = wrap_deg(raw_roll - self.neutral_roll).clamp(-60.0, 60.0);
+        let rel_yaw = wrap_deg(raw_yaw - self.neutral_yaw);
+        let rel_pitch = wrap_deg(raw_pitch - self.neutral_pitch);
+        let rel_roll = wrap_deg(raw_roll - self.neutral_roll);
+        self.apply_smoothing(rel_yaw, rel_pitch, rel_roll, dt_secs)
+    }
 
-        // Mild exponential smoothing (~18ms time constant) for jitter suppression
+    fn apply_smoothing(
+        &mut self,
+        rel_yaw: f32,
+        rel_pitch: f32,
+        rel_roll: f32,
+        dt_secs: f32,
+    ) -> (f32, f32, f32, bool) {
+        let rel_yaw = rel_yaw.clamp(-180.0, 180.0);
+        let rel_pitch = rel_pitch.clamp(-85.0, 85.0);
+        let rel_roll = rel_roll.clamp(-60.0, 60.0);
+
+        // Low-latency exponential smoothing (~5ms time constant) for snappy head tracking
         let smooth_alpha = if dt_secs > 0.0 {
-            1.0 - (-dt_secs / 0.018).exp()
+            1.0 - (-dt_secs / 0.005).exp()
         } else {
-            0.35
+            0.7
         };
         self.smooth_yaw += wrap_deg(rel_yaw - self.smooth_yaw) * smooth_alpha;
         self.smooth_pitch += (rel_pitch - self.smooth_pitch) * smooth_alpha;
         self.smooth_roll += (rel_roll - self.smooth_roll) * smooth_alpha;
 
-        // Deadband of 0.6 degrees avoids unnecessary PipeWire convolver reloads while still
-        const DEADBAND_DEG: f32 = 0.6;
+        // Tight 0.25° deadband keeps updates fluid without redundant PipeWire reloads
+        const DEADBAND_DEG: f32 = 0.25;
         let delta = wrap_deg(self.smooth_yaw - self.last_sent_yaw)
             .abs()
             .max((self.smooth_pitch - self.last_sent_pitch).abs())
@@ -288,11 +371,11 @@ mod tests {
 
     #[test]
     fn turn_head_left_moves_center_speaker_right() {
-        let (az, el) = rotated_speakers_71(30.0, 0.0, 0.0, 1.0);
-        // Center speaker (index 2, base az=0) should now be at 330° (30° to the right)
-        assert!((az[2] - 330.0).abs() < 0.05, "got az={}", az[2]);
+        let (az, el) = rotated_speakers_71(40.0, 0.0, 0.0, 1.0);
+        // Center speaker (index 2, base az=0) should now be at 320° (40° to the right)
+        assert!((az[2] - 320.0).abs() < 0.05, "got az={}", az[2]);
         assert!(el[2].abs() < 0.05, "got el={}", el[2]);
-        // Front-left speaker (index 0, base az=30) should now be straight ahead (0°)
+        // Front-left speaker (index 0, base az=40) should now be straight ahead (0°)
         assert!(az[0].abs() < 0.05 || (az[0] - 360.0).abs() < 0.05, "got az={}", az[0]);
     }
 

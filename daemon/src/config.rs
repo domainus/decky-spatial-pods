@@ -52,6 +52,7 @@ pub struct DaemonConfig {
     pub auto_recenter_secs: f32,
     pub tracking_gain: f32,
     pub speaker_radius: f32,
+    pub room_ambience: f32,
     pub invert_yaw: bool,
     pub invert_pitch: bool,
     pub imu_source: ImuSourceMode,
@@ -69,7 +70,8 @@ impl Default for DaemonConfig {
             anchor: TrackingAnchor::FixedScreen,
             auto_recenter_secs: 8.0,
             tracking_gain: 1.0,
-            speaker_radius: 2.0,
+            speaker_radius: 2.5,
+            room_ambience: 0.35,
             invert_yaw: false,
             invert_pitch: false,
             imu_source: ImuSourceMode::Auto,
@@ -125,18 +127,18 @@ pub struct DaemonStatus {
     pub last_error: Option<String>,
 }
 
-/// Standard 7.1 surround layout in SOFA spherical convention:
+/// Wider cinema 7.1 surround layout in SOFA spherical convention:
 /// Azimuth: 0° front, +90° left, 180° back, 270° (-90°) right.
 /// Order matches `SPEAKER_PREFIXES` in `csrc/pw_bridge.c`:
 /// FL, FR, FC, RL, RR, SL, SR.
 pub const BASE_SPEAKERS_71: [(f32, f32); 7] = [
-    (30.0, 0.0),  // spFL
-    (330.0, 0.0), // spFR
+    (40.0, 0.0),  // spFL (wider front stage for out-of-head imaging)
+    (320.0, 0.0), // spFR
     (0.0, 0.0),   // spFC
-    (135.0, 0.0), // spRL
-    (225.0, 0.0), // spRR
-    (90.0, 0.0),  // spSL
-    (270.0, 0.0), // spSR
+    (140.0, 0.0), // spRL
+    (220.0, 0.0), // spRR
+    (95.0, 0.0),  // spSL
+    (265.0, 0.0), // spSR
 ];
 
 pub fn discover_profiles(assets_dir: &Path) -> Vec<HrtfProfile> {
@@ -174,7 +176,7 @@ fn scan_sofa_dir(dir: &Path, builtin: bool, out: &mut Vec<HrtfProfile>) {
         let name = match stem {
             "mit_kemar_normal" => "Neutral Studio (MIT KEMAR)".to_string(),
             "ircam_listen_1002" => "Natural Balanced (IRCAM LISTEN)".to_string(),
-            "sadie_d1_48k" => "Cinema Room (SADIE II 48kHz)".to_string(),
+            "sadie_h20" => "Cinema Room (SADIE II H20)".to_string(),
             other => other.replace('_', " "),
         };
         out.push(HrtfProfile {

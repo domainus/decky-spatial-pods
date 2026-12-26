@@ -44,11 +44,14 @@ pub const AAP_STOP_MAX2: &[u8] = &[
     0x42, 0x0B, 0x08, 0x06, 0x10, 0x02, 0x1A, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00,
 ];
 
+use crate::math::Quat;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ImuSample {
     pub yaw_deg: f32,
     pub pitch_deg: f32,
     pub roll_deg: f32,
+    pub quat: Option<Quat>,
     pub source: &'static str,
 }
 
@@ -162,8 +165,8 @@ pub fn extract_rtbuddy_payload(packet: &[u8]) -> Option<(i32, &[u8])> {
     None
 }
 
-/// Decode an AAP 0x17 head-tracking packet into (yaw_deg, pitch_deg, roll_deg).
-pub fn decode_aap_head_tracking(packet: &[u8]) -> Option<(f32, f32, f32)> {
+/// Decode an AAP 0x17 head-tracking packet into a normalized raw quaternion.
+pub fn decode_aap_head_tracking_quat(packet: &[u8]) -> Option<Quat> {
     let (service, payload) = extract_rtbuddy_payload(packet)?;
     if !matches!(service, 6 | 14 | 16) || payload.len() < 58 || payload[0] != 1 || payload[9] != 3 {
         return None;
@@ -184,20 +187,18 @@ pub fn decode_aap_head_tracking(packet: &[u8]) -> Option<(f32, f32, f32)> {
     let z = o3 / SCALE;
     let w = (1.0 - len_sq).max(0.0).sqrt();
     let norm = (x * x + y * y + z * z + w * w).sqrt();
-    let (qx, qy, qz, qw) = (x / norm, y / norm, z / norm, w / norm);
+    Some(Quat::new(
+        (w / norm) as f32,
+        (x / norm) as f32,
+        (y / norm) as f32,
+        (z / norm) as f32,
+    ))
+}
 
-    // Y-up Y-X-Z decomposition matching aap-head-tracker
-    let r02 = 2.0 * (qx * qz + qy * qw);
-    let r22 = 1.0 - 2.0 * (qx * qx + qy * qy);
-    let r12 = 2.0 * (qy * qz - qx * qw);
-    let r10 = 2.0 * (qx * qy + qz * qw);
-    let r11 = 1.0 - 2.0 * (qx * qx + qz * qz);
-
-    let yaw = -r02.atan2(r22).to_degrees() as f32;
-    let roll = (-r12).clamp(-1.0, 1.0).asin().to_degrees() as f32;
-    let pitch = -r10.atan2(r11).to_degrees() as f32;
-
-    Some((yaw, pitch, roll))
+/// Decode an AAP 0x17 head-tracking packet into (yaw_deg, pitch_deg, roll_deg).
+pub fn decode_aap_head_tracking(packet: &[u8]) -> Option<(f32, f32, f32)> {
+    let q = decode_aap_head_tracking_quat(packet)?;
+    Some(crate::math::airpods_quat_to_ypr_deg(q))
 }
 
 #[repr(C)]
@@ -378,11 +379,13 @@ pub fn spawn_direct_l2cap_reader(
             if n == 0 {
                 break;
             }
-            if let Some((yaw, pitch, roll)) = decode_aap_head_tracking(&buf[..n as usize]) {
+            if let Some(q) = decode_aap_head_tracking_quat(&buf[..n as usize]) {
+                let (yaw, pitch, roll) = crate::math::airpods_quat_to_ypr_deg(q);
                 let _ = tx.blocking_send(ImuSample {
                     yaw_deg: yaw,
                     pitch_deg: pitch,
                     roll_deg: roll,
+                    quat: Some(q),
                     source: "direct_l2cap",
                 });
             }

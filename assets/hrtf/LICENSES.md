@@ -4,7 +4,7 @@ These SOFA files are mirrored from [`hoene/libmysofa`](https://github.com/hoene/
 
 1. **`mit_kemar_normal.sofa`** — MIT Media Lab KEMAR Dummy-Head Microphone Measurements (Bill Gardner & Keith Martin, MIT Media Lab, 1994). Open research dataset.
 2. **`ircam_listen_1002.sofa`** — IRCAM LISTEN HRTF Database (Subject 1002). Open research dataset (IRCAM / AKG).
-3. **`sadie_d1_48k.sofa`** — SADIE II Database (Subject D1 KEMAR, 48 kHz, 24-bit FIR SOFA), Audio Lab, University of York. Open research dataset (CC BY 4.0).
+3. **`sadie_h20.sofa`** — SADIE II Database (Subject H20 Human Head, 256-tap FIR SOFA), Audio Lab, University of York. Open research dataset (CC BY 4.0).
 
 ## Adding Custom `.sofa` Profiles
 
