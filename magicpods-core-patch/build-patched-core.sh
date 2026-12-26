@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PATCH_FILE="$ROOT_DIR/magicpods-core-patch/head-tracking.patch"
+AUTO_SWITCH_PATCH="$ROOT_DIR/magicpods-core-patch/auto-switch.patch"
 OUT_DIR="$ROOT_DIR/out/magicpodscore"
 WORK_DIR="$(mktemp -d /tmp/magicpodscore-build-XXXX)"
 
@@ -30,7 +31,13 @@ git clone --depth 1 https://github.com/steam3d/MagicPodsCore.git "$WORK_DIR/Magi
 echo "==> Applying head-tracking.patch"
 git -C "$WORK_DIR/MagicPodsCore" apply "$PATCH_FILE"
 
-# Enable parallel C++ compilation inside the container build
+if [ -f "$AUTO_SWITCH_PATCH" ]; then
+  echo "==> Applying auto-switch.patch"
+  git -C "$WORK_DIR/MagicPodsCore" apply "$AUTO_SWITCH_PATCH"
+fi
+
+# Enable parallel C++ compilation and bake $ORIGIN/lib RUNPATH inside the container build
+sed -i 's/RUN cmake -DCMAKE_BUILD_TYPE=Release \.\.\//RUN cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_BUILD_RPATH="\\$ORIGIN\/lib" -DCMAKE_INSTALL_RPATH="\\$ORIGIN\/lib" -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\\$ORIGIN\/lib" ..\//' "$WORK_DIR/MagicPodsCore/Dockerfile"
 sed -i 's/RUN cmake --build \.\//RUN cmake --build .\/ -j$(nproc)/' "$WORK_DIR/MagicPodsCore/Dockerfile"
 
 echo "==> Building SteamOS-compatible magicpodscore via $CONTAINER_TOOL"

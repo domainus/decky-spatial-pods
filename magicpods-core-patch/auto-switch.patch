@@ -1,0 +1,2447 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4e95846..efc1d67 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -129,6 +129,7 @@ add_executable(magicpodscore
+     src/device/capabilities/aap/AapEarDetectionStateCapability.cpp
+     src/device/capabilities/aap/AapHighResolutionMicrophoneCapability.cpp
+     src/device/capabilities/aap/AapHeadTrackingCapability.cpp
++    src/device/capabilities/aap/AapAutoSwitchCapability.cpp
+ 
+     src/device/capabilities/sgb/GalaxyBudsCapability.cpp
+     src/device/capabilities/sgb/GalaxyBudsAncCapability.cpp
+diff --git a/src/DevicesInfoFetcher.cpp b/src/DevicesInfoFetcher.cpp
+index a75595f..7e19fd7 100644
+--- a/src/DevicesInfoFetcher.cpp
++++ b/src/DevicesInfoFetcher.cpp
+@@ -24,31 +24,30 @@ namespace MagicPodsCore {
+     void DevicesInfoFetcher::UpdateBleState()
+     {
+         toml::v3::node_view<toml::v3::node> settingValue = _settingsService->GetSetting("magicpods", "animation");
++        bool animationEnabled = false;
++        if (settingValue.is_boolean()) {
++            animationEnabled = settingValue.as_boolean()->get();
++        } else {
++            Logger::Error("Failed to read animation setting");
++        }
+ 
+-        if (settingValue.is_boolean()){
+-            bool value = settingValue.as_boolean()->get();
+-            // BLE scan keeps BlueZ discovery active and breaks auto-reconnect of other BLE devices,
+-            // so we start it only when there is a device that uses it
+-            if (value && HasAapDevice()){
+-                if (!_isBleScanStarted){
+-                    _bleService->StartListening();
+-                    _bleService->StartScan(true);
+-                    _isBleScanStarted = true;
+-                    Logger::Debug("Ble service started");
+-                }
++        // BLE scan keeps BlueZ discovery active and breaks auto-reconnect of other BLE devices,
++        // so we start it only when a device needs popup animations or in-ear BLE auto-switch.
++        const bool needsBleScan = (animationEnabled && HasAapDevice()) || HasAutoSwitchBleDevice();
++        if (needsBleScan) {
++            if (!_isBleScanStarted) {
++                _bleService->StartListening();
++                _bleService->StartScan(true);
++                _isBleScanStarted = true;
++                Logger::Debug("Ble service started");
+             }
+-            else
+-            {
+-                if (_isBleScanStarted){
+-                    _bleService->StopScan();
+-                    _isBleScanStarted = false;
+-                    Logger::Debug("Ble service stopped");
+-                }
++        } else {
++            if (_isBleScanStarted) {
++                _bleService->StopScan();
++                _isBleScanStarted = false;
++                Logger::Debug("Ble service stopped");
+             }
+         }
+-        else{
+-            Logger::Error("Failed to read animation setting");
+-        }
+     }
+ 
+     bool DevicesInfoFetcher::HasAapDevice() const
+@@ -60,13 +59,30 @@ namespace MagicPodsCore {
+         return false;
+     }
+ 
++    bool DevicesInfoFetcher::HasAutoSwitchBleDevice() const
++    {
++        for (const auto& [address, device] : _devicesMap) {
++            if (std::dynamic_pointer_cast<AapDevice>(device) == nullptr)
++                continue;
++            const bool enabled = device->LoadSettingBool("auto_switch").value_or(false);
++            const bool requireInEar = device->LoadSettingBool("auto_switch_require_in_ear").value_or(false);
++            if (enabled && requireInEar)
++                return true;
++        }
++        return false;
++    }
++
+     DevicesInfoFetcher::DevicesInfoFetcher(const std::shared_ptr<SettingsService> &settingsService): _settingsService{settingsService} {
+         _audioClient = std::make_shared<PulseAudioClient>();
+         _mediaController = std::make_shared<MediaController>();
+         _bleService = std::make_shared<DBusBasedBleAdvertisingService>(_dbusService);
+         _onSettingsChangeId = _settingsService->GetOnSettingUpdateEvent().Subscribe([this](size_t id, const UpdatedSettingNotification& notification){
+-        if (notification.GetContainerName() == "magicpods" && notification.GetSettingName() == "animation")
++            if ((notification.GetContainerName() == "magicpods" && notification.GetSettingName() == "animation") ||
++                notification.GetSettingName() == "auto_switch" ||
++                notification.GetSettingName() == "auto_switch_require_in_ear")
++            {
+                 UpdateBleState();
++            }
+         });
+ 
+         ClearAndFillDevicesMap();
+diff --git a/src/DevicesInfoFetcher.h b/src/DevicesInfoFetcher.h
+index 7a9c2cb..7dd0888 100644
+--- a/src/DevicesInfoFetcher.h
++++ b/src/DevicesInfoFetcher.h
+@@ -42,6 +42,7 @@ namespace MagicPodsCore {
+         bool _isBleScanStarted = false;
+         void UpdateBleState();
+         bool HasAapDevice() const;
++        bool HasAutoSwitchBleDevice() const;
+ 
+         std::map<std::string, std::shared_ptr<Device>> _devicesMap{}; // address -> device
+         std::shared_ptr<Device> _activeDevice{};
+diff --git a/src/client/Client.cpp b/src/client/Client.cpp
+index 020c899..172c0e3 100644
+--- a/src/client/Client.cpp
++++ b/src/client/Client.cpp
+@@ -12,6 +12,7 @@
+ #include <thread>
+ #include <sys/ioctl.h>
+ #include <fcntl.h>
++#include <poll.h>
+ #include <exception>
+ #include <cerrno>
+ #include <cstring>
+@@ -189,14 +190,42 @@ namespace MagicPodsCore {
+         addr.l2_psm = htobs(0x1001);					/* server's port number */
+         str2ba(_address.c_str(), &addr.l2_bdaddr);		/* server's Bluetooth Address */
+ 
+-        /* connect to server */
+-        if(connect(_socket, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+-            Logger::Error("%s L2CAP connect failed: %s", _address.c_str(), strerror(errno));
+-            // A failed attempt must not keep its descriptor, Start() is retried while the adapter still reports the device as connected.
+-            CloseSocket();
+-            return false;
++        /* connect to server with bounded timeout so unreachable buds cannot stall lifecycle */
++        constexpr int L2CAP_CONNECT_TIMEOUT_MS = 6000;
++        const int origFlags = fcntl(_socket, F_GETFL, 0);
++        if (origFlags >= 0)
++            fcntl(_socket, F_SETFL, origFlags | O_NONBLOCK);
++
++        int rc = connect(_socket, (struct sockaddr *)&addr, sizeof(addr));
++        if (rc != 0) {
++            if (errno != EINPROGRESS) {
++                Logger::Error("%s L2CAP connect failed: %s", _address.c_str(), strerror(errno));
++                CloseSocket();
++                return false;
++            }
++
++            struct pollfd pfd{};
++            pfd.fd = _socket;
++            pfd.events = POLLOUT;
++            int pollRc = poll(&pfd, 1, L2CAP_CONNECT_TIMEOUT_MS);
++            if (pollRc <= 0) {
++                Logger::Error("%s L2CAP connect %s", _address.c_str(), pollRc == 0 ? "timed out" : strerror(errno));
++                CloseSocket();
++                return false;
++            }
++
++            int soErr = 0;
++            socklen_t soErrLen = sizeof(soErr);
++            if (getsockopt(_socket, SOL_SOCKET, SO_ERROR, &soErr, &soErrLen) != 0 || soErr != 0) {
++                Logger::Error("%s L2CAP connect failed: %s", _address.c_str(), strerror(soErr != 0 ? soErr : errno));
++                CloseSocket();
++                return false;
++            }
+         }
+ 
++        if (origFlags >= 0)
++            fcntl(_socket, F_SETFL, origFlags);
++
+         return true;
+     }
+ 
+diff --git a/src/dbus/DBusDeviceInfo.cpp b/src/dbus/DBusDeviceInfo.cpp
+index a30b51f..e2c0c4a 100644
+--- a/src/dbus/DBusDeviceInfo.cpp
++++ b/src/dbus/DBusDeviceInfo.cpp
+@@ -16,6 +16,16 @@ namespace MagicPodsCore {
+             _address = deviceInterface.at("Address").get<std::string>();
+         }
+ 
++        if (deviceInterface.contains("Adapter")) {
++            try {
++                const auto adapterPath = deviceInterface.at("Adapter").get<sdbus::ObjectPath>();
++                auto adapterProxy = sdbus::createProxy("org.bluez", adapterPath);
++                _adapterAddress = adapterProxy->getProperty("Address").onInterface("org.bluez.Adapter1").get<std::string>();
++            } catch (const sdbus::Error& e) {
++                Logger::Debug("DBusDeviceInfo: failed to query Adapter1.Address: %s", e.what());
++            }
++        }
++
+         if (deviceInterface.contains("Modalias")) {
+             const auto vidPid = ParseVidPid(deviceInterface.at("Modalias").get<std::string>());
+             _vendorId = vidPid[0];
+@@ -140,6 +150,22 @@ namespace MagicPodsCore {
+         _deviceProxy->callMethodAsync("Connect").withTimeout(std::chrono::seconds(10)).onInterface("org.bluez.Device1").uponReplyInvoke(callback);
+     }
+ 
++    void DBusDeviceInfo::ConnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback) {
++        _deviceProxy->callMethodAsync("ConnectProfile")
++            .withTimeout(std::chrono::seconds(10))
++            .onInterface("org.bluez.Device1")
++            .withArguments(uuid)
++            .uponReplyInvoke(callback);
++    }
++
++    void DBusDeviceInfo::DisconnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback) {
++        _deviceProxy->callMethodAsync("DisconnectProfile")
++            .withTimeout(std::chrono::seconds(10))
++            .onInterface("org.bluez.Device1")
++            .withArguments(uuid)
++            .uponReplyInvoke(callback);
++    }
++
+     void DBusDeviceInfo::Disconnect() {
+         _deviceProxy->callMethod("Disconnect").onInterface("org.bluez.Device1").dontExpectReply();
+     }
+diff --git a/src/dbus/DBusDeviceInfo.h b/src/dbus/DBusDeviceInfo.h
+index e90d2bc..8b44502 100644
+--- a/src/dbus/DBusDeviceInfo.h
++++ b/src/dbus/DBusDeviceInfo.h
+@@ -19,6 +19,7 @@ namespace MagicPodsCore {
+         std::unique_ptr<sdbus::IProxy> _deviceProxy{};
+ 
+         std::string _address{};
++        std::string _adapterAddress{};
+         unsigned short _productId{};
+         unsigned short _vendorId{};
+         std::vector<std::string> _uuids{};
+@@ -44,6 +45,10 @@ namespace MagicPodsCore {
+             return _address;
+         }
+ 
++        const std::string& GetAdapterAddress() const {
++            return _adapterAddress;
++        }
++
+         unsigned short GetProductId() const {
+             return _productId;
+         }
+@@ -90,6 +95,8 @@ namespace MagicPodsCore {
+ 
+         void Connect();
+         void ConnectAsync(std::function<void(const sdbus::Error*)>&& callback);
++        void ConnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback);
++        void DisconnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback);
+         void Disconnect();
+         void DisconnectAsync(std::function<void(const sdbus::Error*)>&& callback);
+ 
+diff --git a/src/device/AapDevice.cpp b/src/device/AapDevice.cpp
+index 36f71c9..1530ae0 100644
+--- a/src/device/AapDevice.cpp
++++ b/src/device/AapDevice.cpp
+@@ -34,19 +34,210 @@
+ #include "capabilities/aap/AapHearingProtectionStrengthCapability.h"
+ #include "capabilities/aap/AapOptimizedChargeCapability.h"
+ #include "capabilities/aap/AapSleepDetectionCapability.h"
++#include "capabilities/aap/AapAutoSwitchCapability.h"
+ #include "sdk/aap/setters/AapInit.h"
+ #include "sdk/aap/setters/AapInitExt.h"
+ #include "sdk/aap/setters/AapEnableNotifications.h"
+ #include "sdk/aap/setters/AapPrivateKeys.h"
+ #include "capabilities/cmn/CmnBluetoothCodecCapability.h"
+ 
++#include <future>
++#include <thread>
++
+ namespace MagicPodsCore
+ {
++    namespace
++    {
++        constexpr const char* A2DP_SINK_UUID = "0000110b-0000-1000-8000-00805f9b34fb";
++    }
++
+     void AapDevice::OnResponseDataReceived(const std::vector<unsigned char> &data)
+     {
++        _hasEstablishedSession.store(true);
+         _onResponseDataRecived.FireEvent(data);
+     }
+ 
++    bool AapDevice::ShouldRestartClientAfterConnectionLost() const
++    {
++        // When auto-switch is enabled and we already had a live AAP session,
++        // a sudden L2CAP 0x1001 drop usually means an iPhone/Mac took over the
++        // AirPods. Yield instead of retrying 0x1001 and fighting Apple.
++        if (_autoSwitchYieldEnabled.load() && _hasEstablishedSession.load())
++            return false;
++        return true;
++    }
++
++    void AapDevice::OnClientConnectionLost()
++    {
++        if (IsLocalDisconnectRequested())
++        {
++            _hasEstablishedSession.store(false);
++            return;
++        }
++        if (_autoSwitchYieldEnabled.load() && _hasEstablishedSession.exchange(false))
++        {
++            Logger::Info("%s: AAP session dropped by remote peer (yielding to external host)", GetName().c_str());
++            _onExternalTakeoverEvent.FireEvent(true);
++        }
++    }
++
++    void AapDevice::OnDeviceDisconnected(bool wasLocalDisconnect)
++    {
++        const bool hadSession = _hasEstablishedSession.exchange(false);
++        if (!wasLocalDisconnect && hadSession)
++        {
++            Logger::Info("%s: Bluetooth link dropped externally (Apple device takeover)", GetName().c_str());
++            _onExternalTakeoverEvent.FireEvent(true);
++        }
++    }
++
++    void AapDevice::UpdateBleInEar(bool inEar)
++    {
++        bool changed = false;
++        {
++            std::lock_guard<std::mutex> lock(_blePresenceMutex);
++            changed = (_bleLastSeen.time_since_epoch().count() == 0) || (_bleInEar != inEar);
++            _bleInEar = inEar;
++            _bleLastSeen = std::chrono::steady_clock::now();
++        }
++        if (changed)
++            Logger::Info("%s: BLE in-ear presence updated: %s", GetName().c_str(), inEar ? "in-ear" : "not-worn");
++    }
++
++    bool AapDevice::IsBleInEarFresh(std::chrono::seconds maxAge) const
++    {
++        std::lock_guard<std::mutex> lock(_blePresenceMutex);
++        if (!_bleInEar || _bleLastSeen.time_since_epoch().count() == 0)
++            return false;
++        return (std::chrono::steady_clock::now() - _bleLastSeen) <= maxAge;
++    }
++
++    void AapDevice::SetAutoSwitchYieldEnabled(bool enabled)
++    {
++        _autoSwitchYieldEnabled.store(enabled);
++    }
++
++    void AapDevice::SetHeadTrackingActive(bool active)
++    {
++        if (_headTrackingActive.exchange(active) != active)
++            _onHeadTrackingActiveChangedEvent.FireEvent(active);
++    }
++
++    void AapDevice::ReleaseAudioProfileAsync()
++    {
++        try {
++            DisconnectProfileAsync(A2DP_SINK_UUID, [name = GetName()](const sdbus::Error* err) {
++                if (err)
++                    Logger::Debug("%s: DisconnectProfile(A2DP) finished: %s", name.c_str(), err->what());
++                else
++                    Logger::Info("%s: released A2DP audio profile while keeping AAP multipoint link", name.c_str());
++            });
++        } catch (const sdbus::Error& e) {
++            Logger::Debug("%s: DisconnectProfile(A2DP) threw: %s", GetName().c_str(), e.what());
++        }
++    }
++
++    bool AapDevice::TakeOverAsync(std::function<void(bool)> onComplete)
++    {
++        if (_takeoverInProgress.exchange(true))
++            return false;
++
++        std::weak_ptr<Device> weakBase = weak_from_this();
++        std::thread([weakBase, onComplete = std::move(onComplete)]() mutable {
++            auto finish = [&](bool ok) {
++                if (auto dev = std::dynamic_pointer_cast<AapDevice>(weakBase.lock()))
++                    dev->_takeoverInProgress.store(false);
++                if (onComplete)
++                    onComplete(ok);
++            };
++
++            auto self = std::dynamic_pointer_cast<AapDevice>(weakBase.lock());
++            if (!self) {
++                finish(false);
++                return;
++            }
++
++            Logger::Info("%s: starting fast parallel A2DP + AAP 0x1001 takeover", self->GetName().c_str());
++
++            // 1. Kick off BlueZ ConnectProfile(A2DP_SINK) immediately so bluetoothd suspends
++            //    LE discovery and pages the AirPods at full BR/EDR duty cycle while bringing up A2DP.
++            auto profilePromise = std::make_shared<std::promise<bool>>();
++            auto profileFuture = profilePromise->get_future();
++            auto profileDone = std::make_shared<std::atomic<bool>>(false);
++            try {
++                self->ConnectProfileAsync(A2DP_SINK_UUID, [profilePromise, profileDone](const sdbus::Error* err) {
++                    if (!profileDone->exchange(true))
++                        profilePromise->set_value(err == nullptr);
++                });
++            } catch (const sdbus::Error& e) {
++                Logger::Warn("%s: ConnectProfile(A2DP) threw: %s", self->GetName().c_str(), e.what());
++                if (!profileDone->exchange(true))
++                    profilePromise->set_value(false);
++            }
++
++            // 2. Simultaneously page L2CAP PSM 0x1001 + AapInit in parallel so even if an Apple
++            //    host holds the AirPods tightly, AAP takeover claims the ACL link right away.
++            if (!self->_client->IsStarted()) {
++                self->_hasEstablishedSession.store(false);
++                if (!self->TryStartClient()) {
++                    Logger::Debug("%s: parallel L2CAP 0x1001 connect deferred to BlueZ Connected event", self->GetName().c_str());
++                }
++            }
++
++            bool a2dpOk = (profileFuture.wait_for(std::chrono::seconds(7)) == std::future_status::ready) &&
++                          profileFuture.get();
++
++            if (!a2dpOk && !self->GetConnected()) {
++                Logger::Debug("%s: ConnectProfile(A2DP) failed, falling back to Device1.Connect()", self->GetName().c_str());
++                auto connectPromise = std::make_shared<std::promise<bool>>();
++                auto connectFuture = connectPromise->get_future();
++                auto connectDone = std::make_shared<std::atomic<bool>>(false);
++
++                try {
++                    self->ConnectAsync([connectPromise, connectDone](const sdbus::Error* err) {
++                        if (!connectDone->exchange(true))
++                            connectPromise->set_value(err == nullptr);
++                    });
++                } catch (const sdbus::Error& e) {
++                    Logger::Warn("%s: Device1.Connect() threw: %s", self->GetName().c_str(), e.what());
++                    if (!connectDone->exchange(true))
++                        connectPromise->set_value(false);
++                }
++
++                a2dpOk = (connectFuture.wait_for(std::chrono::seconds(7)) == std::future_status::ready) &&
++                         connectFuture.get();
++            }
++
++            // 3. Route audio as soon as PipeWire exposes the Bluetooth card (50ms poll),
++            //    preserving SpatialPods' virtual 7.1 sink if it already took default.
++            auto audioClient = self->GetAudioClient();
++            const std::string cardName = audioClient->GetNameFromMac(self->GetAddress());
++            bool routed = false;
++            const auto cardDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
++            while (std::chrono::steady_clock::now() < cardDeadline) {
++                if (audioClient->GetSinkInfoByName("spatialpods_virtual_71").has_value())
++                {
++                    Logger::Info("%s: SpatialPods virtual sink active, leaving PipeWire routing to SpatialPods", self->GetName().c_str());
++                    routed = true;
++                    break;
++                }
++                if (auto card = audioClient->GetCardInfoByName(cardName); card.has_value()) {
++                    routed = audioClient->SwitchToCard(card.value());
++                    break;
++                }
++                std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            }
++
++            Logger::Info("%s: AAP takeover finished (a2dp=%s, routed=%s)",
++                         self->GetName().c_str(),
++                         a2dpOk ? "ok" : "err",
++                         routed ? "ok" : "err");
++            finish(a2dpOk || routed);
++        }).detach();
++
++        return true;
++    }
++
+     AapDevice::AapDevice(std::shared_ptr<DBusDeviceInfo> deviceInfo,
+         std::shared_ptr<PulseAudioClient> audioClient,
+         std::shared_ptr<SettingsService> settingsService,
+@@ -182,6 +373,7 @@ namespace MagicPodsCore
+         device->capabilities.push_back(std::make_unique<AapOptimizedChargeCapability>(*device));
+         device->capabilities.push_back(std::make_unique<AapSleepDetectionCapability>(*device));
+         device->capabilities.push_back(std::make_unique<AapPressAndHoldAirPodModeCapability>(*device));
++        device->capabilities.push_back(std::make_unique<AapAutoSwitchCapability>(*device));
+ 
+         //setting related
+         if (AapStemControlCapability::IsSupported(deviceInfo->GetProductId()))
+diff --git a/src/device/AapDevice.h b/src/device/AapDevice.h
+index 75c319e..64f1277 100644
+--- a/src/device/AapDevice.h
++++ b/src/device/AapDevice.h
+@@ -4,6 +4,11 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <chrono>
++#include <functional>
++#include <mutex>
++
+ #include "Event.h"
+ #include "Device.h"
+ #include "sdk/aap/setters/AapRequest.h"
+@@ -26,13 +31,25 @@ namespace MagicPodsCore
+         Event<const std::vector<unsigned char>> _onResponseDataRecived{};
+         Event<const BleAdertisingData> _onLeDataReceived{};        
+         Event<const nlohmann::json> _onAnimationTriggered{};
++        Event<bool> _onExternalTakeoverEvent{};
++        Event<bool> _onHeadTrackingActiveChangedEvent{};
+         bool _earDetectionVolumeReductionActive{false};
+         bool _conversationAwarenessVolumeReductionActive{false};
+         bool _volumeReduced{false};
+         std::string _volumeSinkName{};
+         pa_cvolume _savedVolume{};
+         pa_cvolume _reducedVolume{};
++        mutable std::mutex _blePresenceMutex{};
++        bool _bleInEar{false};
++        std::chrono::steady_clock::time_point _bleLastSeen{};
++        std::atomic<bool> _hasEstablishedSession{false};
++        std::atomic<bool> _autoSwitchYieldEnabled{false};
++        std::atomic<bool> _takeoverInProgress{false};
++        std::atomic<bool> _headTrackingActive{false};
+         void OnResponseDataReceived(const std::vector<unsigned char> &data) override;
++        bool ShouldRestartClientAfterConnectionLost() const override;
++        void OnClientConnectionLost() override;
++        void OnDeviceDisconnected(bool wasLocalDisconnect) override;
+ 
+     public:
+         explicit AapDevice(std::shared_ptr<DBusDeviceInfo> deviceInfo, std::shared_ptr<PulseAudioClient> audioClient, std::shared_ptr<SettingsService> settingsService, std::shared_ptr<MediaController> mediaController, std::shared_ptr<DBusBasedBleAdvertisingService> bleService);
+@@ -52,6 +69,24 @@ namespace MagicPodsCore
+             return _onAnimationTriggered;
+         }
+ 
++        Event<bool> &GetExternalTakeoverEvent()
++        {
++            return _onExternalTakeoverEvent;
++        }
++
++        Event<bool> &GetHeadTrackingActiveChangedEvent()
++        {
++            return _onHeadTrackingActiveChangedEvent;
++        }
++
++        void UpdateBleInEar(bool inEar);
++        bool IsBleInEarFresh(std::chrono::seconds maxAge) const;
++        void SetAutoSwitchYieldEnabled(bool enabled);
++        void SetHeadTrackingActive(bool active);
++        bool IsHeadTrackingActive() const { return _headTrackingActive.load(); }
++        bool TakeOverAsync(std::function<void(bool)> onComplete = {});
++        void ReleaseAudioProfileAsync();
++
+         void SendData(const AapRequest &setter);
+         void FireAnimation(const nlohmann::json &json);
+         void StartVolumeReduction(AapVolumeReductionReason reason, int percent);
+diff --git a/src/device/Device.cpp b/src/device/Device.cpp
+index bf3a6dc..51db5be 100644
+--- a/src/device/Device.cpp
++++ b/src/device/Device.cpp
+@@ -71,7 +71,11 @@ namespace MagicPodsCore {
+             clientConnectionLostEventId = _client->GetOnConnectionLostEvent().Subscribe([this](size_t id, const std::string &address)
+             {
+                 Logger::Info("%s: client connection lost while still reported as connected", GetName().c_str());
+-                RestartClientAfterConnectionLost();
++                OnClientConnectionLost();
++                if (ShouldRestartClientAfterConnectionLost())
++                    RestartClientAfterConnectionLost();
++                else
++                    SetClientState(ClientState::Disconnected);
+             });
+         }
+ 
+@@ -81,11 +85,15 @@ namespace MagicPodsCore {
+         });
+ 
+         _deviceConnectedStatusChangedEvent = _deviceInfo->GetConnectionStatus().GetEvent().Subscribe([this](size_t listenerId, bool newConnectedValue) {
+-            if (_connected != newConnectedValue) {
++            bool changed = (_connected != newConnectedValue);
++            if (changed) {
+                 _connected = newConnectedValue;
+                 Logger::Debug("%s: PropertiesChanged:Connected %s",GetName().c_str(), _connected ? "true" : "false");
+                 _onConnectedPropertyChangedEvent.FireEvent(_connected);
+             }
++            if (_connected) {
++                _localDisconnectRequested = false;
++            }
+             if (_client){
+                 if (_connected){
+                     // Attempts spent on the previous connection are not held against the new one
+@@ -99,6 +107,10 @@ namespace MagicPodsCore {
+                     Logger::Info("%s _client stopped from PropertiesChanged", GetName().c_str());
+                 }
+             }
++            if (changed && !_connected) {
++                const bool wasLocal = _localDisconnectRequested.exchange(false);
++                OnDeviceDisconnected(wasLocal);
++            }
+         });
+ 
+         _connected = _deviceInfo->GetConnectionStatus().GetValue();
+@@ -153,16 +165,32 @@ namespace MagicPodsCore {
+     bool Device::TryStartClient()
+     {
+         _client->Start([this](Client& client) {
+-            for (auto& data: this->_clientStartData){
+-                // Some devices send the start data to discover something and have no use for the rest of it once answered
+-                if (ShouldStopSendingStartData()){
+-                    Logger::Debug("%s: start data is no longer needed, skipping the rest", GetName().c_str());
+-                    break;
+-                }
++            if (_clientStartData.empty())
++                return;
+ 
+-                client.SendData(data);
+-                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+-            }
++            // Send the initial handshake immediately without blocking the caller.
++            if (!ShouldStopSendingStartData())
++                client.SendData(_clientStartData.front());
++
++            if (_clientStartData.size() <= 1)
++                return;
++
++            // Drain remaining startup packets asynchronously so takeover/A2DP is never stalled by sleeps.
++            std::thread([weakDevice = weak_from_this()]() {
++                for (size_t i = 1;; ++i) {
++                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
++                    auto dev = weakDevice.lock();
++                    if (!dev || !dev->_client || !dev->_client->IsStarted())
++                        break;
++                    if (i >= dev->_clientStartData.size())
++                        break;
++                    if (dev->ShouldStopSendingStartData()) {
++                        Logger::Debug("%s: start data is no longer needed, skipping the rest", dev->GetName().c_str());
++                        break;
++                    }
++                    dev->_client->SendData(dev->_clientStartData[i]);
++                }
++            }).detach();
+         });
+ 
+         return _client->IsStarted();
+@@ -209,11 +237,21 @@ namespace MagicPodsCore {
+         _deviceInfo->ConnectAsync(std::move(callback));
+     }
+ 
++    void Device::ConnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback) {
++        _deviceInfo->ConnectProfileAsync(uuid, std::move(callback));
++    }
++
++    void Device::DisconnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback) {
++        _deviceInfo->DisconnectProfileAsync(uuid, std::move(callback));
++    }
++
+     void Device::Disconnect() {
++        _localDisconnectRequested = true;
+         _deviceInfo->Disconnect();
+     }
+ 
+     void Device::DisconnectAsync(std::function<void(const sdbus::Error*)>&& callback) {
++        _localDisconnectRequested = true;
+         _deviceInfo->DisconnectAsync(std::move(callback));
+     }
+ 
+diff --git a/src/device/Device.h b/src/device/Device.h
+index cc7be1e..ebaa42c 100644
+--- a/src/device/Device.h
++++ b/src/device/Device.h
+@@ -46,12 +46,12 @@ namespace MagicPodsCore {
+         size_t clientConnectionLostEventId{};
+         std::atomic<int> _clientReconnectAttempts{0};
+         std::atomic<bool> _clientRestartPending{false};
++        std::atomic<bool> _localDisconnectRequested{false};
+         size_t _deviceConnectedStatusChangedEvent{};
+         size_t _deviceHandsFreeBatteryStatusChangedEvent{};
+         virtual void OnResponseDataReceived(const std::vector<unsigned char> &data) = 0;
+         void SubscribeCapabilitiesChanges();
+         void UnsubscribeCapabilitiesChanges();
+-        bool TryStartClient();
+         void StartClient();
+         void RestartClientAfterConnectionLost();
+         void SetClientState(ClientState state);
+@@ -64,8 +64,14 @@ namespace MagicPodsCore {
+         std::vector<std::unique_ptr<Capability>> capabilities{};
+         std::vector<size_t> capabilityEventIds{};
+         void Init();
++        bool TryStartClient();
+         // Lets a device stop the start data early once it served its purpose.
+         virtual bool ShouldStopSendingStartData() const { return false; }
++        // Allows AAP devices to yield cleanly when an Apple host takes over the link.
++        virtual bool ShouldRestartClientAfterConnectionLost() const { return true; }
++        virtual void OnClientConnectionLost() {}
++        virtual void OnDeviceDisconnected(bool wasLocalDisconnect) {}
++        bool IsLocalDisconnectRequested() const { return _localDisconnectRequested.load(); }
+ 
+     public:
+         Device(std::shared_ptr<DBusDeviceInfo> deviceInfo, std::shared_ptr<PulseAudioClient> audioClient, std::shared_ptr<SettingsService> settingsService, std::shared_ptr<MediaController> mediaController);
+@@ -82,6 +88,11 @@ namespace MagicPodsCore {
+             return _deviceInfo->GetAddress();
+         }
+ 
++        const std::string& GetAdapterAddress() const {
++            std::lock_guard lock{_propertyMutex};
++            return _deviceInfo->GetAdapterAddress();
++        }
++
+         bool GetConnected() const {
+             std::lock_guard lock{_propertyMutex};
+             return _deviceInfo->GetConnectionStatus().GetValue();
+@@ -145,6 +156,8 @@ namespace MagicPodsCore {
+ 
+         void Connect(); // TODO: может полностью перейти на Async?
+         void ConnectAsync(std::function<void(const sdbus::Error*)>&& callback);
++        void ConnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback);
++        void DisconnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback);
+ 
+         void Disconnect(); // TODO: может полностью перейти на Async?
+         void DisconnectAsync(std::function<void(const sdbus::Error*)>&& callback);
+diff --git a/src/device/capabilities/aap/AapAutoSwitchCapability.cpp b/src/device/capabilities/aap/AapAutoSwitchCapability.cpp
+new file mode 100644
+index 0000000..699146b
+--- /dev/null
++++ b/src/device/capabilities/aap/AapAutoSwitchCapability.cpp
+@@ -0,0 +1,850 @@
++// MagicPodsCore: https://github.com/steam3d/MagicPodsCore
++// Copyright: 2020-2026 Aleksandr Maslov <https://magicpods.app> & Andrei Litvintsev <a.a.litvintsev@gmail.com>
++// License: GPL-3.0
++
++#include "AapAutoSwitchCapability.h"
++#include "Logger.h"
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <cstdio>
++#include <cstring>
++#include <string_view>
++#include <thread>
++
++namespace MagicPodsCore
++{
++    namespace
++    {
++        constexpr unsigned char OPCODE_CONTROL_COMMAND = 0x09;
++        constexpr unsigned char OPCODE_AUDIO_SOURCE = 0x0E;
++        constexpr unsigned char OPCODE_SMART_ROUTING = 0x10;
++        constexpr unsigned char OPCODE_SMART_ROUTING_RESP = 0x11;
++        constexpr unsigned char OPCODE_CONNECTED_DEVICES = 0x2E;
++        constexpr unsigned char OPCODE_SET_FEATURE_FLAGS = 0x4D;
++        constexpr unsigned char CTRL_OWNS_CONNECTION = 0x06;
++
++        std::string ToUpperMac(std::string mac)
++        {
++            std::transform(mac.begin(), mac.end(), mac.begin(), [](unsigned char c) {
++                return static_cast<char>(std::toupper(c));
++            });
++            return mac;
++        }
++
++        bool ParseMacBytes(const std::string& mac, std::array<unsigned char, 6>& out, bool reverse)
++        {
++            if (mac.size() != 17)
++                return false;
++            unsigned int b[6]{};
++            if (std::sscanf(mac.c_str(), "%2x:%2x:%2x:%2x:%2x:%2x",
++                            &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6)
++                return false;
++            for (int i = 0; i < 6; ++i)
++            {
++                if (i < 5 && mac[static_cast<size_t>(i * 3 + 2)] != ':')
++                    return false;
++                out[static_cast<size_t>(reverse ? (5 - i) : i)] = static_cast<unsigned char>(b[i]);
++            }
++            return true;
++        }
++
++        std::string FormatMacBytes(const unsigned char* bytes, bool reverse)
++        {
++            char buf[18]{};
++            if (reverse)
++            {
++                std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
++                              bytes[5], bytes[4], bytes[3], bytes[2], bytes[1], bytes[0]);
++            }
++            else
++            {
++                std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
++                              bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
++            }
++            return std::string{buf};
++        }
++
++        void AppendOpackString(std::vector<unsigned char>& out, std::string_view s)
++        {
++            out.push_back(static_cast<unsigned char>(0x40u + s.size()));
++            out.insert(out.end(), s.begin(), s.end());
++        }
++
++        std::vector<unsigned char> WrapSmartRoutingPacket(
++            const std::string& targetMac,
++            const std::vector<unsigned char>& payload)
++        {
++            std::array<unsigned char, 6> revMac{};
++            if (!ParseMacBytes(targetMac, revMac, true))
++                return {};
++
++            std::vector<unsigned char> pkt;
++            pkt.reserve(14 + payload.size());
++            pkt.insert(pkt.end(), {0x04, 0x00, 0x04, 0x00, OPCODE_SMART_ROUTING, 0x00});
++            pkt.insert(pkt.end(), revMac.begin(), revMac.end());
++            const uint16_t len = static_cast<uint16_t>(payload.size());
++            pkt.push_back(static_cast<unsigned char>(len & 0xFFu));
++            pkt.push_back(static_cast<unsigned char>((len >> 8) & 0xFFu));
++            pkt.insert(pkt.end(), payload.begin(), payload.end());
++            return pkt;
++        }
++
++        bool HasAapHeader(const std::vector<unsigned char>& data)
++        {
++            return data.size() >= 6 &&
++                   data[0] == 0x04 && data[1] == 0x00 &&
++                   data[2] == 0x04 && data[3] == 0x00 &&
++                   data[5] == 0x00;
++        }
++    }
++
++    void AapAutoSwitchStateMachine::OnStreamStarted(uint32_t streamIndex, Clock::time_point now)
++    {
++        _pendingStreamIndex = streamIndex;
++        _hasPendingStream = true;
++        _pendingStartedAt = now;
++    }
++
++    void AapAutoSwitchStateMachine::OnExternalTakeover(Clock::time_point now)
++    {
++        const auto until = now + EXTERNAL_TAKEOVER_COOLDOWN;
++        if (!_hasCooldown || until > _cooldownUntil)
++        {
++            _cooldownUntil = until;
++            _hasCooldown = true;
++        }
++        _externalTakeoverAt = now;
++        _hasExternalTakeover = true;
++        _hasPendingStream = false;
++        _takeoverInFlight = false;
++    }
++
++    void AapAutoSwitchStateMachine::OnTakeoverStarted()
++    {
++        _takeoverInFlight = true;
++        _hasPendingStream = false;
++    }
++
++    void AapAutoSwitchStateMachine::OnTakeoverAttemptFinished(bool succeeded, Clock::time_point now)
++    {
++        _takeoverInFlight = false;
++        if (!succeeded)
++        {
++            const auto until = now + FAILED_TAKEOVER_BACKOFF;
++            if (!_hasCooldown || until > _cooldownUntil)
++            {
++                _cooldownUntil = until;
++                _hasCooldown = true;
++            }
++            _hasPendingStream = false;
++        }
++    }
++
++    void AapAutoSwitchStateMachine::OnConnected()
++    {
++        _takeoverInFlight = false;
++        _hasPendingStream = false;
++    }
++
++    bool AapAutoSwitchStateMachine::ShouldTriggerTakeover(
++        const AapAutoSwitchSettings& settings,
++        bool alreadyActiveOnThisHost,
++        bool streamStillActive,
++        bool bleInEarFresh,
++        Clock::time_point now) const
++    {
++        if (!settings.enabled || alreadyActiveOnThisHost || _takeoverInFlight)
++            return false;
++
++        if (!_hasPendingStream || !streamStillActive)
++            return false;
++
++        if (now - _pendingStartedAt < PLAYBACK_DEBOUNCE)
++            return false;
++
++        if (_hasExternalTakeover && _pendingStartedAt < _externalTakeoverAt)
++            return false;
++
++        if (_hasCooldown && now < _cooldownUntil)
++            return false;
++
++        if (settings.requireInEarBle && !bleInEarFresh)
++            return false;
++
++        return true;
++    }
++
++    std::vector<unsigned char> AapAutoSwitchCapability::BuildOwnsConnectionPacket(bool owns)
++    {
++        return {
++            0x04, 0x00, 0x04, 0x00, OPCODE_CONTROL_COMMAND, 0x00,
++            CTRL_OWNS_CONNECTION, static_cast<unsigned char>(owns ? 0x01 : 0x00),
++            0x00, 0x00, 0x00
++        };
++    }
++
++    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiFeatureFlagsPacket()
++    {
++        // Superset of MagicPodsCore AapInitExt (0x0E) and LibrePods TiPi Smart Routing flags (0xD7).
++        return {
++            0x04, 0x00, 0x04, 0x00, OPCODE_SET_FEATURE_FLAGS, 0x00,
++            0xDF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++        };
++    }
++
++    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiNewDevicePacket(
++        const std::string& selfMac, const std::string& targetMac)
++    {
++        std::array<unsigned char, 6> check{};
++        if (!ParseMacBytes(selfMac, check, false))
++            return {};
++        const std::string upperSelf = ToUpperMac(selfMac);
++
++        std::vector<unsigned char> payload{0x01, 0xE5};
++        AppendOpackString(payload, "playingApp");
++        AppendOpackString(payload, "NA");
++        AppendOpackString(payload, "hostStreamingState");
++        AppendOpackString(payload, "NO");
++        AppendOpackString(payload, "btAddress");
++        AppendOpackString(payload, upperSelf);
++        AppendOpackString(payload, "btName");
++        AppendOpackString(payload, "LinuxPC");
++        AppendOpackString(payload, "otherDeviceAudioCategory");
++        payload.push_back(0x30);
++        payload.push_back(0x64);
++        return WrapSmartRoutingPacket(targetMac, payload);
++    }
++
++    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiAddDevicePacket(
++        const std::string& selfMac, const std::string& targetMac)
++    {
++        std::array<unsigned char, 6> check{};
++        if (!ParseMacBytes(selfMac, check, false))
++            return {};
++        const std::string upperSelf = ToUpperMac(selfMac);
++
++        std::vector<unsigned char> payload{0x01, 0xE5};
++        AppendOpackString(payload, "idleTime");
++        payload.push_back(0x08);
++        AppendOpackString(payload, "newTipi");
++        payload.push_back(0x01);
++        AppendOpackString(payload, "btAddress");
++        AppendOpackString(payload, upperSelf);
++        AppendOpackString(payload, "btName");
++        AppendOpackString(payload, "LinuxPC");
++        AppendOpackString(payload, "nearbyAudioScore");
++        payload.push_back(0x0E);
++        return WrapSmartRoutingPacket(targetMac, payload);
++    }
++
++    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiMediaInfoPacket(
++        const std::string& selfMac, const std::string& targetMac, bool streaming)
++    {
++        std::array<unsigned char, 6> check{};
++        if (!ParseMacBytes(selfMac, check, false))
++            return {};
++        const std::string upperSelf = ToUpperMac(selfMac);
++
++        std::vector<unsigned char> payload{0x01, 0xE5};
++        AppendOpackString(payload, "PlayingApp");
++        AppendOpackString(payload, streaming ? "com.google.ios.youtube" : "NA");
++        AppendOpackString(payload, "HostStreamingState");
++        AppendOpackString(payload, streaming ? "YES" : "NO");
++        AppendOpackString(payload, "btAddress");
++        AppendOpackString(payload, upperSelf);
++        AppendOpackString(payload, "btName");
++        AppendOpackString(payload, "LinuxPC");
++        AppendOpackString(payload, "otherDeviceAudioCategory");
++        if (streaming)
++        {
++            payload.push_back(0x31);
++            payload.push_back(0x2D);
++            payload.push_back(0x01);
++        }
++        else
++        {
++            payload.push_back(0x30);
++            payload.push_back(0x64);
++        }
++        return WrapSmartRoutingPacket(targetMac, payload);
++    }
++
++    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiHijackPacket(const std::string& targetMac)
++    {
++        std::vector<unsigned char> payload{0x01, 0xE5};
++        AppendOpackString(payload, "localscore");
++        payload.push_back(0x30);
++        payload.push_back(0x64);
++        AppendOpackString(payload, "reason");
++        AppendOpackString(payload, "Hijackv2");
++        AppendOpackString(payload, "audioRoutingScore");
++        payload.push_back(0x31);
++        payload.push_back(0x2D);
++        payload.push_back(0x01);
++        AppendOpackString(payload, "audioRoutingSetOwnershipToFalse");
++        payload.push_back(0x01);
++        AppendOpackString(payload, "remotescore");
++        payload.push_back(0xA5);
++        return WrapSmartRoutingPacket(targetMac, payload);
++    }
++
++    std::vector<std::string> AapAutoSwitchCapability::ParseConnectedDevicesPacket(const std::vector<unsigned char>& data)
++    {
++        if (!HasAapHeader(data) || data[4] != OPCODE_CONNECTED_DEVICES || data.size() < 9)
++            return {};
++
++        const size_t count = static_cast<size_t>(data[8]);
++        std::vector<std::string> macs;
++        size_t offset = 9;
++        for (size_t i = 0; i < count && offset + 8 <= data.size(); ++i, offset += 8)
++        {
++            macs.push_back(FormatMacBytes(data.data() + offset, false));
++        }
++        return macs;
++    }
++
++    std::optional<std::pair<std::string, uint8_t>> AapAutoSwitchCapability::ParseAudioSourcePacket(
++        const std::vector<unsigned char>& data)
++    {
++        if (!HasAapHeader(data) || data[4] != OPCODE_AUDIO_SOURCE || data.size() < 13)
++            return std::nullopt;
++        return std::make_pair(FormatMacBytes(data.data() + 6, true), static_cast<uint8_t>(data[12]));
++    }
++
++    bool AapAutoSwitchCapability::IsSmartRoutingOwnershipRelease(const std::vector<unsigned char>& data)
++    {
++        if (!HasAapHeader(data) || data[4] != OPCODE_SMART_ROUTING_RESP || data.size() <= 14)
++            return false;
++        const std::string_view text(reinterpret_cast<const char*>(data.data() + 12), data.size() - 12);
++        return text.find("SetOwnershipToFalse") != std::string_view::npos;
++    }
++
++    std::optional<bool> AapAutoSwitchCapability::ParseOwnsConnectionControl(const std::vector<unsigned char>& data)
++    {
++        if (!HasAapHeader(data) || data[4] != OPCODE_CONTROL_COMMAND || data.size() < 8)
++            return std::nullopt;
++        if (data[6] != CTRL_OWNS_CONNECTION)
++            return std::nullopt;
++        return data[7] == 0x01;
++    }
++
++    AapAutoSwitchSettings AapAutoSwitchCapability::LoadSettings() const
++    {
++        AapAutoSwitchSettings settings{};
++        settings.enabled = device.LoadSettingBool("auto_switch").value_or(false);
++        settings.requireInEarBle = device.LoadSettingBool("auto_switch_require_in_ear").value_or(false);
++        settings.pauseOnExternalTakeover = device.LoadSettingBool("auto_switch_pause_on_takeover").value_or(true);
++        const int64_t idleSecs = device.LoadSettingInt("auto_switch_release_on_idle").value_or(0);
++        settings.releaseOnIdleSeconds = static_cast<int>(std::clamp<int64_t>(idleSecs, 0, 3600));
++        return settings;
++    }
++
++    void AapAutoSwitchCapability::SaveSettings(const AapAutoSwitchSettings& settings)
++    {
++        device.SaveSettingBool("auto_switch", settings.enabled);
++        device.SaveSettingBool("auto_switch_require_in_ear", settings.requireInEarBle);
++        device.SaveSettingBool("auto_switch_pause_on_takeover", settings.pauseOnExternalTakeover);
++        device.SaveSettingInt("auto_switch_release_on_idle", settings.releaseOnIdleSeconds);
++        device.SetAutoSwitchYieldEnabled(settings.enabled);
++    }
++
++    nlohmann::json AapAutoSwitchCapability::CreateJsonBody()
++    {
++        const auto settings = LoadSettings();
++        auto bodyJson = nlohmann::json::object();
++        bodyJson["selected"] = nlohmann::json::object();
++        bodyJson["selected"]["enabled"] = settings.enabled;
++        bodyJson["selected"]["requireInEarBle"] = settings.requireInEarBle;
++        bodyJson["selected"]["pauseOnExternalTakeover"] = settings.pauseOnExternalTakeover;
++        bodyJson["selected"]["releaseOnIdleSeconds"] = settings.releaseOnIdleSeconds;
++        return bodyJson;
++    }
++
++    void AapAutoSwitchCapability::ScheduleTipiFeatureFlags()
++    {
++        if (!LoadSettings().enabled || !device.GetConnected())
++            return;
++
++        const uint64_t gen = ++_tipiInitGeneration;
++        std::weak_ptr<Device> weakDevice = device.weak_from_this();
++        std::thread([this, weakDevice, gen]() {
++            std::this_thread::sleep_for(std::chrono::milliseconds(650));
++            auto locked = weakDevice.lock();
++            if (!locked)
++                return;
++            if (_tipiInitGeneration.load() != gen || !device.GetConnected() || !LoadSettings().enabled)
++                return;
++            device.SendRawData(BuildTipiFeatureFlagsPacket());
++        }).detach();
++    }
++
++    void AapAutoSwitchCapability::NotifyPeersStreamingState(bool streaming)
++    {
++        if (!LoadSettings().enabled || !device.GetConnected())
++            return;
++        const std::string selfMac = ToUpperMac(device.GetAdapterAddress());
++        if (selfMac.size() != 17)
++            return;
++
++        std::vector<std::string> peers;
++        {
++            std::lock_guard<std::mutex> lock(_mutex);
++            peers.assign(_connectedPeers.begin(), _connectedPeers.end());
++        }
++        for (const auto& peer : peers)
++        {
++            auto pkt = BuildTipiMediaInfoPacket(selfMac, peer, streaming);
++            if (!pkt.empty())
++                device.SendRawData(pkt);
++        }
++    }
++
++    void AapAutoSwitchCapability::SendTipiHijackToPeers()
++    {
++        std::vector<std::string> peers;
++        {
++            std::lock_guard<std::mutex> lock(_mutex);
++            peers.assign(_connectedPeers.begin(), _connectedPeers.end());
++        }
++        for (const auto& peer : peers)
++        {
++            Logger::Info("%s: sending Apple TiPi Hijackv2 to peer %s", device.GetName().c_str(), peer.c_str());
++            auto pkt = BuildTipiHijackPacket(peer);
++            if (!pkt.empty())
++                device.SendRawData(pkt);
++        }
++    }
++
++    void AapAutoSwitchCapability::HandleRemoteOwnershipYield(const char* reason)
++    {
++        const auto settings = LoadSettings();
++        if (!settings.enabled)
++            return;
++
++        const bool previouslyOwned = _ownsConnection.exchange(false);
++        CancelIdleRelease();
++        {
++            std::lock_guard<std::mutex> lock(_mutex);
++            _stateMachine.OnExternalTakeover(AapAutoSwitchStateMachine::Clock::now());
++            ++_debounceGeneration;
++        }
++
++        Logger::Info("%s: yielding A2DP to Apple peer (%s), keeping multipoint AAP link",
++                     device.GetName().c_str(), reason);
++        device.SendRawData(BuildOwnsConnectionPacket(false));
++        device.ReleaseAudioProfileAsync();
++
++        if (previouslyOwned && settings.pauseOnExternalTakeover)
++        {
++            Logger::Info("%s: pausing local media after Apple peer takeover", device.GetName().c_str());
++            device.PauseMedia();
++        }
++    }
++
++    void AapAutoSwitchCapability::OnReceivedData(const std::vector<unsigned char>& data)
++    {
++        if (!HasAapHeader(data) || !LoadSettings().enabled)
++            return;
++
++        const unsigned char opcode = data[4];
++        const std::string selfMac = ToUpperMac(device.GetAdapterAddress());
++
++        if (opcode == OPCODE_CONNECTED_DEVICES)
++        {
++            const auto macs = ParseConnectedDevicesPacket(data);
++            std::vector<std::string> newlyAdded;
++            {
++                std::lock_guard<std::mutex> lock(_mutex);
++                std::set<std::string> nextPeers;
++                for (const auto& mac : macs)
++                {
++                    if (!selfMac.empty() && mac == selfMac)
++                        continue;
++                    nextPeers.insert(mac);
++                    if (_connectedPeers.find(mac) == _connectedPeers.end())
++                        newlyAdded.push_back(mac);
++                }
++                _connectedPeers = std::move(nextPeers);
++            }
++            for (const auto& peer : newlyAdded)
++            {
++                Logger::Info("%s: Apple TiPi multipoint peer connected: %s", device.GetName().c_str(), peer.c_str());
++                if (selfMac.size() == 17)
++                {
++                    auto newDev = BuildTipiNewDevicePacket(selfMac, peer);
++                    auto addTipi = BuildTipiAddDevicePacket(selfMac, peer);
++                    if (!newDev.empty())
++                        device.SendRawData(newDev);
++                    if (!addTipi.empty())
++                        device.SendRawData(addTipi);
++                }
++            }
++            return;
++        }
++
++        if (opcode == OPCODE_AUDIO_SOURCE)
++        {
++            auto parsed = ParseAudioSourcePacket(data);
++            if (!parsed.has_value())
++                return;
++            const auto& [mac, type] = parsed.value();
++            if (type != 0 && !selfMac.empty() && mac != selfMac)
++            {
++                Logger::Info("%s: Apple peer %s became active audio source (type=%u)",
++                             device.GetName().c_str(), mac.c_str(), static_cast<unsigned>(type));
++                HandleRemoteOwnershipYield("TiPi AudioSource");
++            }
++            return;
++        }
++
++        if (opcode == OPCODE_SMART_ROUTING_RESP)
++        {
++            if (IsSmartRoutingOwnershipRelease(data))
++                HandleRemoteOwnershipYield("TiPi SetOwnershipToFalse");
++            return;
++        }
++
++        if (opcode == OPCODE_CONTROL_COMMAND)
++        {
++            if (auto owns = ParseOwnsConnectionControl(data); owns.has_value())
++            {
++                if (*owns)
++                {
++                    _ownsConnection.store(true);
++                }
++                else
++                {
++                    HandleRemoteOwnershipYield("AAP OwnsConnection=false");
++                }
++            }
++        }
++    }
++
++    void AapAutoSwitchCapability::CancelIdleRelease()
++    {
++        ++_idleGeneration;
++    }
++
++    void AapAutoSwitchCapability::ScheduleIdleReleaseIfNeeded()
++    {
++        const auto settings = LoadSettings();
++        if (!settings.enabled || settings.releaseOnIdleSeconds <= 0)
++            return;
++        if (!device.GetConnected() || device.IsHeadTrackingActive())
++            return;
++
++        auto audioClient = device.GetAudioClient();
++        if (audioClient && audioClient->HasActivePlayback())
++            return;
++
++        const uint64_t gen = ++_idleGeneration;
++        const int delaySec = settings.releaseOnIdleSeconds;
++        std::weak_ptr<Device> weakDevice = device.weak_from_this();
++
++        std::thread([this, weakDevice, gen, delaySec]() {
++            std::this_thread::sleep_for(std::chrono::seconds(delaySec));
++            auto locked = weakDevice.lock();
++            if (!locked)
++                return;
++            if (_idleGeneration.load() != gen)
++                return;
++
++            const auto currentSettings = LoadSettings();
++            if (!currentSettings.enabled || currentSettings.releaseOnIdleSeconds <= 0)
++                return;
++            if (!device.GetConnected())
++                return;
++            if (device.IsHeadTrackingActive())
++            {
++                Logger::Debug("%s: skipping idle release while SpatialPods head tracking is active", device.GetName().c_str());
++                return;
++            }
++
++            auto client = device.GetAudioClient();
++            if (client)
++            {
++                if (client->HasActivePlayback())
++                    return;
++                if (client->GetSinkInfoByName("spatialpods_virtual_71").has_value())
++                {
++                    Logger::Debug("%s: skipping idle release while SpatialPods virtual sink is active", device.GetName().c_str());
++                    return;
++                }
++                const std::string cardName = client->GetNameFromMac(device.GetAddress());
++                if (client->HasActiveCaptureForCard(cardName))
++                {
++                    Logger::Debug("%s: skipping idle release while AirPods mic is in use", device.GetName().c_str());
++                    return;
++                }
++            }
++
++            Logger::Info("%s: idle for %ds, releasing AirPods to ecosystem", device.GetName().c_str(), delaySec);
++            try {
++                device.DisconnectAsync([](const sdbus::Error*) {});
++            } catch (const sdbus::Error& e) {
++                Logger::Warn("%s: idle release DisconnectAsync failed: %s", device.GetName().c_str(), e.what());
++            }
++        }).detach();
++    }
++
++    void AapAutoSwitchCapability::ScheduleEvaluationAfterDebounce(uint64_t generation, uint32_t streamIndex)
++    {
++        std::weak_ptr<Device> weakDevice = device.weak_from_this();
++        std::thread([this, weakDevice, generation, streamIndex]() {
++            std::this_thread::sleep_for(AapAutoSwitchStateMachine::PLAYBACK_DEBOUNCE);
++            auto locked = weakDevice.lock();
++            if (!locked)
++                return;
++            if (_debounceGeneration.load() != generation)
++                return;
++            EvaluateTakeover(streamIndex);
++        }).detach();
++    }
++
++    void AapAutoSwitchCapability::EvaluateTakeover(uint32_t streamIndex)
++    {
++        const auto settings = LoadSettings();
++        if (!settings.enabled)
++            return;
++
++        auto audioClient = device.GetAudioClient();
++        const bool isConnected = device.GetConnected();
++        bool hasAudioCard = false;
++        if (isConnected && audioClient)
++        {
++            const std::string cardName = audioClient->GetNameFromMac(device.GetAddress());
++            hasAudioCard = audioClient->GetCardInfoByName(cardName).has_value();
++        }
++        const bool alreadyActiveOnThisHost = isConnected && _ownsConnection.load() && hasAudioCard;
++        if (alreadyActiveOnThisHost)
++            return;
++
++        const bool streamStillActive = audioClient && audioClient->IsTriggerStreamActive(streamIndex);
++        const bool bleInEarFresh = device.IsBleInEarFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
++        const auto now = AapAutoSwitchStateMachine::Clock::now();
++
++        {
++            std::lock_guard<std::mutex> lock(_mutex);
++            if (!_stateMachine.ShouldTriggerTakeover(settings, alreadyActiveOnThisHost, streamStillActive, bleInEarFresh, now))
++            {
++                Logger::Info(
++                    "%s: autoSwitch skipped stream %u (active=%s, bleInEarFresh=%s, requireInEarBle=%s)",
++                    device.GetName().c_str(),
++                    streamIndex,
++                    streamStillActive ? "true" : "false",
++                    bleInEarFresh ? "true" : "false",
++                    settings.requireInEarBle ? "true" : "false");
++                return;
++            }
++            _stateMachine.OnTakeoverStarted();
++        }
++
++        if (isConnected)
++        {
++            Logger::Info("%s: playback stream %u active, reclaiming audio via Apple TiPi Smart Routing",
++                         device.GetName().c_str(), streamIndex);
++            _ownsConnection.store(true);
++            device.SendRawData(BuildOwnsConnectionPacket(true));
++            NotifyPeersStreamingState(true);
++            SendTipiHijackToPeers();
++        }
++        else
++        {
++            Logger::Info("%s: playback stream %u active, pulling AirPods via AAP takeover",
++                         device.GetName().c_str(), streamIndex);
++        }
++
++        std::weak_ptr<Device> weakDevice = device.weak_from_this();
++        const bool started = device.TakeOverAsync([this, weakDevice](bool succeeded) {
++            auto locked = weakDevice.lock();
++            if (!locked)
++                return;
++            std::lock_guard<std::mutex> lock(_mutex);
++            _stateMachine.OnTakeoverAttemptFinished(succeeded, AapAutoSwitchStateMachine::Clock::now());
++        });
++
++        if (!started)
++        {
++            std::lock_guard<std::mutex> lock(_mutex);
++            _stateMachine.OnTakeoverAttemptFinished(false, AapAutoSwitchStateMachine::Clock::now());
++        }
++    }
++
++    AapAutoSwitchCapability::AapAutoSwitchCapability(AapDevice& device)
++        : AapCapability("autoSwitch", false, device)
++    {
++        isAvailable = true;
++        const auto initialSettings = LoadSettings();
++        this->device.SetAutoSwitchYieldEnabled(initialSettings.enabled);
++
++        if (auto audioClient = this->device.GetAudioClient())
++        {
++            _streamStartedEventId = audioClient->GetPlaybackStreamStartedEvent().Subscribe(
++                [this](size_t, uint32_t streamIndex)
++                {
++                    CancelIdleRelease();
++                    uint64_t gen = 0;
++                    {
++                        std::lock_guard<std::mutex> lock(_mutex);
++                        _stateMachine.OnStreamStarted(streamIndex, AapAutoSwitchStateMachine::Clock::now());
++                        gen = ++_debounceGeneration;
++                    }
++                    ScheduleEvaluationAfterDebounce(gen, streamIndex);
++                });
++
++            _playbackActiveEventId = audioClient->GetPlaybackActiveChangedEvent().Subscribe(
++                [this](size_t, bool active)
++                {
++                    NotifyPeersStreamingState(active);
++                    if (active)
++                        CancelIdleRelease();
++                    else
++                        ScheduleIdleReleaseIfNeeded();
++                });
++        }
++
++        _externalTakeoverEventId = this->device.GetExternalTakeoverEvent().Subscribe(
++            [this](size_t, bool)
++            {
++                _ownsConnection.store(false);
++                CancelIdleRelease();
++                {
++                    std::lock_guard<std::mutex> lock(_mutex);
++                    _stateMachine.OnExternalTakeover(AapAutoSwitchStateMachine::Clock::now());
++                    ++_debounceGeneration;
++                }
++
++                const auto settings = LoadSettings();
++                if (settings.enabled && settings.pauseOnExternalTakeover)
++                {
++                    Logger::Info("%s: pausing local media after external Apple takeover", this->device.GetName().c_str());
++                    this->device.PauseMedia();
++                }
++            });
++
++        _connectedEventId = this->device.GetConnectedPropertyChangedEvent().Subscribe(
++            [this](size_t, bool connected)
++            {
++                if (connected)
++                {
++                    _ownsConnection.store(true);
++                    {
++                        std::lock_guard<std::mutex> lock(_mutex);
++                        _stateMachine.OnConnected();
++                    }
++                    ScheduleTipiFeatureFlags();
++                    ScheduleIdleReleaseIfNeeded();
++                }
++                else
++                {
++                    ++_tipiInitGeneration;
++                    {
++                        std::lock_guard<std::mutex> lock(_mutex);
++                        _connectedPeers.clear();
++                    }
++                    CancelIdleRelease();
++                }
++            });
++
++        _headTrackingEventId = this->device.GetHeadTrackingActiveChangedEvent().Subscribe(
++            [this](size_t, bool active)
++            {
++                if (active)
++                    CancelIdleRelease();
++                else
++                    ScheduleIdleReleaseIfNeeded();
++            });
++    }
++
++    AapAutoSwitchCapability::~AapAutoSwitchCapability()
++    {
++        ++_tipiInitGeneration;
++        if (auto audioClient = device.GetAudioClient())
++        {
++            if (_streamStartedEventId != 0)
++                audioClient->GetPlaybackStreamStartedEvent().Unsubscribe(_streamStartedEventId);
++            if (_playbackActiveEventId != 0)
++                audioClient->GetPlaybackActiveChangedEvent().Unsubscribe(_playbackActiveEventId);
++        }
++    }
++
++    void AapAutoSwitchCapability::SetFromJson(const nlohmann::json& json)
++    {
++        if (!json.contains(name))
++            return;
++
++        const auto& capability = json.at(name);
++        if (!capability.contains("selected") || !capability["selected"].is_object())
++        {
++            Logger::Error("Error: AapAutoSwitchCapability::SetFromJson got no selected object");
++            return;
++        }
++
++        const auto& selected = capability.at("selected");
++        AapAutoSwitchSettings settings = LoadSettings();
++
++        if (selected.contains("enabled"))
++        {
++            if (!selected["enabled"].is_boolean())
++            {
++                Logger::Error("Error: AapAutoSwitchCapability::SetFromJson enabled must be bool");
++                return;
++            }
++            settings.enabled = selected["enabled"].get<bool>();
++        }
++
++        if (selected.contains("requireInEarBle"))
++        {
++            if (!selected["requireInEarBle"].is_boolean())
++            {
++                Logger::Error("Error: AapAutoSwitchCapability::SetFromJson requireInEarBle must be bool");
++                return;
++            }
++            settings.requireInEarBle = selected["requireInEarBle"].get<bool>();
++        }
++
++        if (selected.contains("pauseOnExternalTakeover"))
++        {
++            if (!selected["pauseOnExternalTakeover"].is_boolean())
++            {
++                Logger::Error("Error: AapAutoSwitchCapability::SetFromJson pauseOnExternalTakeover must be bool");
++                return;
++            }
++            settings.pauseOnExternalTakeover = selected["pauseOnExternalTakeover"].get<bool>();
++        }
++
++        if (selected.contains("releaseOnIdleSeconds"))
++        {
++            if (!selected["releaseOnIdleSeconds"].is_number_integer())
++            {
++                Logger::Error("Error: AapAutoSwitchCapability::SetFromJson releaseOnIdleSeconds must be int");
++                return;
++            }
++            const int64_t val = selected["releaseOnIdleSeconds"].get<int64_t>();
++            if (val < 0 || val > 3600)
++            {
++                Logger::Error("Error: AapAutoSwitchCapability::SetFromJson releaseOnIdleSeconds out of range");
++                return;
++            }
++            settings.releaseOnIdleSeconds = static_cast<int>(val);
++        }
++
++        SaveSettings(settings);
++        if (settings.enabled)
++            ScheduleTipiFeatureFlags();
++        if (settings.enabled && settings.releaseOnIdleSeconds > 0)
++            ScheduleIdleReleaseIfNeeded();
++        else
++            CancelIdleRelease();
++
++        _onChanged.FireEvent(*this);
++        Logger::Info("%s: autoSwitch updated (enabled=%s, requireInEarBle=%s, pauseOnExternalTakeover=%s, releaseOnIdleSeconds=%d)",
++                     device.GetName().c_str(),
++                     settings.enabled ? "true" : "false",
++                     settings.requireInEarBle ? "true" : "false",
++                     settings.pauseOnExternalTakeover ? "true" : "false",
++                     settings.releaseOnIdleSeconds);
++    }
++}
+diff --git a/src/device/capabilities/aap/AapAutoSwitchCapability.h b/src/device/capabilities/aap/AapAutoSwitchCapability.h
+new file mode 100644
+index 0000000..5c0b2bc
+--- /dev/null
++++ b/src/device/capabilities/aap/AapAutoSwitchCapability.h
+@@ -0,0 +1,119 @@
++// MagicPodsCore: https://github.com/steam3d/MagicPodsCore
++// Copyright: 2020-2026 Aleksandr Maslov <https://magicpods.app> & Andrei Litvintsev <a.a.litvintsev@gmail.com>
++// License: GPL-3.0
++
++#pragma once
++
++#include "AapCapability.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <mutex>
++#include <optional>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace MagicPodsCore
++{
++    struct AapAutoSwitchSettings
++    {
++        bool enabled{false};
++        bool requireInEarBle{false};
++        bool pauseOnExternalTakeover{true};
++        int releaseOnIdleSeconds{0};
++
++        bool operator==(const AapAutoSwitchSettings& other) const = default;
++    };
++
++    // Pure state machine for seamless Apple-ecosystem audio switching decisions.
++    // Driven by per-stream playback start/uncork edges so permanently open idle streams
++    // in background apps never block or false-trigger switching.
++    class AapAutoSwitchStateMachine
++    {
++    public:
++        using Clock = std::chrono::steady_clock;
++
++        static constexpr std::chrono::milliseconds PLAYBACK_DEBOUNCE{250};
++        static constexpr std::chrono::seconds EXTERNAL_TAKEOVER_COOLDOWN{5};
++        static constexpr std::chrono::seconds FAILED_TAKEOVER_BACKOFF{15};
++        static constexpr std::chrono::seconds BLE_IN_EAR_MAX_AGE{15};
++
++    private:
++        uint32_t _pendingStreamIndex{0};
++        bool _hasPendingStream{false};
++        Clock::time_point _pendingStartedAt{};
++        bool _hasCooldown{false};
++        Clock::time_point _cooldownUntil{};
++        bool _hasExternalTakeover{false};
++        Clock::time_point _externalTakeoverAt{};
++        bool _takeoverInFlight{false};
++
++    public:
++        void OnStreamStarted(uint32_t streamIndex, Clock::time_point now);
++        void OnExternalTakeover(Clock::time_point now);
++        void OnTakeoverStarted();
++        void OnTakeoverAttemptFinished(bool succeeded, Clock::time_point now);
++        void OnConnected();
++
++        bool ShouldTriggerTakeover(
++            const AapAutoSwitchSettings& settings,
++            bool alreadyActiveOnThisHost,
++            bool streamStillActive,
++            bool bleInEarFresh,
++            Clock::time_point now) const;
++    };
++
++    class AapAutoSwitchCapability : public AapCapability
++    {
++    private:
++        mutable std::mutex _mutex{};
++        AapAutoSwitchStateMachine _stateMachine{};
++        std::set<std::string> _connectedPeers{};
++        std::atomic<bool> _ownsConnection{true};
++        std::atomic<uint64_t> _debounceGeneration{0};
++        std::atomic<uint64_t> _idleGeneration{0};
++        std::atomic<uint64_t> _tipiInitGeneration{0};
++        size_t _streamStartedEventId{0};
++        size_t _playbackActiveEventId{0};
++        size_t _externalTakeoverEventId{0};
++        size_t _connectedEventId{0};
++        size_t _headTrackingEventId{0};
++
++        AapAutoSwitchSettings LoadSettings() const;
++        void SaveSettings(const AapAutoSwitchSettings& settings);
++        void ScheduleEvaluationAfterDebounce(uint64_t generation, uint32_t streamIndex);
++        void EvaluateTakeover(uint32_t streamIndex);
++        void ScheduleIdleReleaseIfNeeded();
++        void CancelIdleRelease();
++        void ScheduleTipiFeatureFlags();
++        void NotifyPeersStreamingState(bool streaming);
++        void SendTipiHijackToPeers();
++        void HandleRemoteOwnershipYield(const char* reason);
++
++    protected:
++        nlohmann::json CreateJsonBody() override;
++        void OnReceivedData(const std::vector<unsigned char>& data) override;
++        // Auto-switch stays available while disconnected so users can toggle it anytime.
++        void Reset() override {}
++
++    public:
++        explicit AapAutoSwitchCapability(AapDevice& device);
++        ~AapAutoSwitchCapability() override;
++        void SetFromJson(const nlohmann::json& json) override;
++
++        // Apple TiPi Smart Routing packet helpers (exposed for unit tests).
++        static std::vector<unsigned char> BuildOwnsConnectionPacket(bool owns);
++        static std::vector<unsigned char> BuildTipiFeatureFlagsPacket();
++        static std::vector<unsigned char> BuildTipiNewDevicePacket(const std::string& selfMac, const std::string& targetMac);
++        static std::vector<unsigned char> BuildTipiAddDevicePacket(const std::string& selfMac, const std::string& targetMac);
++        static std::vector<unsigned char> BuildTipiMediaInfoPacket(const std::string& selfMac, const std::string& targetMac, bool streaming);
++        static std::vector<unsigned char> BuildTipiHijackPacket(const std::string& targetMac);
++        static std::vector<std::string> ParseConnectedDevicesPacket(const std::vector<unsigned char>& data);
++        static std::optional<std::pair<std::string, uint8_t>> ParseAudioSourcePacket(const std::vector<unsigned char>& data);
++        static bool IsSmartRoutingOwnershipRelease(const std::vector<unsigned char>& data);
++        static std::optional<bool> ParseOwnsConnectionControl(const std::vector<unsigned char>& data);
++    };
++}
+diff --git a/src/device/capabilities/aap/AapHeadTrackingCapability.cpp b/src/device/capabilities/aap/AapHeadTrackingCapability.cpp
+index 4e2a869..6f77a23 100644
+--- a/src/device/capabilities/aap/AapHeadTrackingCapability.cpp
++++ b/src/device/capabilities/aap/AapHeadTrackingCapability.cpp
+@@ -7,11 +7,13 @@
+ #include "sdk/aap/enums/AapModelIds.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
+ #include <sys/socket.h>
+ #include <sys/un.h>
++#include <thread>
+ #include <unistd.h>
+ 
+ namespace MagicPodsCore
+@@ -241,8 +243,10 @@ namespace MagicPodsCore
+ 
+     AapHeadTrackingCapability::~AapHeadTrackingCapability()
+     {
++        ++_startGeneration;
+         if (_enabled.load())
+             SendStopPackets();
++        device.SetHeadTrackingActive(false);
+         CloseImuSocket();
+     }
+ 
+@@ -363,24 +367,46 @@ namespace MagicPodsCore
+ 
+         const bool want = cap["selected"].get<bool>();
+         const bool prev = _enabled.exchange(want);
+-        if (want == prev)
+-            return;
+ 
+         if (want)
+         {
+-            Logger::Info("Head tracking enabled via API");
++            device.SetHeadTrackingActive(true);
++            const uint64_t gen = ++_startGeneration;
++            if (!prev)
++                Logger::Info("Head tracking enabled via API");
+             SendStartPackets();
++
++            // Re-send once after async AAP startup packets (AapInitExt) finish draining so
++            // head tracking starts immediately even when SpatialPods enables it right on reconnect.
++            std::weak_ptr<Device> weakDevice = device.weak_from_this();
++            std::thread([this, weakDevice, gen]() {
++                std::this_thread::sleep_for(std::chrono::milliseconds(700));
++                auto locked = weakDevice.lock();
++                if (!locked)
++                    return;
++                if (_startGeneration.load() == gen && _enabled.load() && device.GetConnected())
++                    SendStartPackets();
++            }).detach();
++
++            if (!prev)
++                _onChanged.FireEvent(*this);
+         }
+         else
+         {
++            ++_startGeneration;
++            device.SetHeadTrackingActive(false);
++            if (!prev)
++                return;
+             Logger::Info("Head tracking disabled via API");
+             SendStopPackets();
++            _onChanged.FireEvent(*this);
+         }
+-        _onChanged.FireEvent(*this);
+     }
+ 
+     void AapHeadTrackingCapability::Reset()
+     {
++        ++_startGeneration;
++        device.SetHeadTrackingActive(false);
+         if (_enabled.exchange(false))
+             _onChanged.FireEvent(*this);
+         isAvailable = true;
+diff --git a/src/device/capabilities/aap/AapHeadTrackingCapability.h b/src/device/capabilities/aap/AapHeadTrackingCapability.h
+index 84f7cf0..5e1f03a 100644
+--- a/src/device/capabilities/aap/AapHeadTrackingCapability.h
++++ b/src/device/capabilities/aap/AapHeadTrackingCapability.h
+@@ -16,6 +16,7 @@ namespace MagicPodsCore
+     {
+     private:
+         std::atomic<bool> _enabled{false};
++        std::atomic<uint64_t> _startGeneration{0};
+         int _imuSocket{-1};
+         std::string _imuSocketPath{};
+ 
+diff --git a/src/device/capabilities/aap/AppAnimationCapability.cpp b/src/device/capabilities/aap/AppAnimationCapability.cpp
+index c27aa1f..c6b3c68 100644
+--- a/src/device/capabilities/aap/AppAnimationCapability.cpp
++++ b/src/device/capabilities/aap/AppAnimationCapability.cpp
+@@ -51,6 +51,9 @@ namespace MagicPodsCore
+                     if (!Aes::VerifyRPA(adData.GetAddress(), irk))
+                         continue;
+ 
++                    if (auto inEar = AppAnimationCapability::ParseBleInEar(bytes, this->device.GetProductId()); inEar.has_value())
++                        this->device.UpdateBleInEar(inEar.value());
++
+                     std::optional<bleData> toFire{};
+                     {
+                         std::lock_guard<std::mutex> lock(locker);
+@@ -338,4 +341,37 @@ namespace MagicPodsCore
+         }
+         return data;
+     }
++
++    std::optional<bool> AppAnimationCapability::ParseBleInEar(const std::vector<uint8_t> &buffer, unsigned short model)
++    {
++        if (buffer.size() < 27)
++            return std::nullopt;
++
++        if (buffer[0] != 0x07 || buffer[1] != 0x19)
++            return std::nullopt;
++
++        if (buffer[1] + 2 != buffer.size())
++            return std::nullopt;
++
++        uint16_t leModel = (static_cast<uint16_t>(buffer[4]) << 8) | buffer[3];
++        if (leModel != model || !IsAnimationSupport(model))
++            return std::nullopt;
++
++        const uint8_t utp = buffer[5];
++        const uint8_t capCount = buffer[8];
++        const auto aapModel = static_cast<AapModelIds>(leModel);
++
++        if (aapModel == AapModelIds::airpodsmax ||
++            aapModel == AapModelIds::airpodsmax2024 ||
++            aapModel == AapModelIds::airpodsmax2)
++        {
++            const bool isPopup = (capCount >> 4) == 8;
++            return !isPopup && (utp & 0b0010'0010) == 0b0010'0010;
++        }
++
++        const bool bothInCase = (utp & 0b0000'0100) != 0;
++        const bool primaryInEar = (utp & 0b0000'0010) != 0;
++        const bool secondaryInEar = (utp & 0b0000'1000) != 0;
++        return !bothInCase && (primaryInEar || secondaryInEar);
++    }
+ }
+diff --git a/src/device/capabilities/aap/AppAnimationCapability.h b/src/device/capabilities/aap/AppAnimationCapability.h
+index 94ad1a9..c6f0083 100644
+--- a/src/device/capabilities/aap/AppAnimationCapability.h
++++ b/src/device/capabilities/aap/AppAnimationCapability.h
+@@ -113,5 +113,6 @@ namespace MagicPodsCore
+         void SetFromJson(const nlohmann::json &json) override {};
+ 
+         static std::optional<bleData> ParseBle(const std::vector<uint8_t> &buffer, unsigned short model, const std::string &enc = {});
++        static std::optional<bool> ParseBleInEar(const std::vector<uint8_t> &buffer, unsigned short model);
+     };
+ }
+\ No newline at end of file
+diff --git a/src/pulseaudio/PulseAudioClient.cpp b/src/pulseaudio/PulseAudioClient.cpp
+index 5dd8a53..e41e9ce 100644
+--- a/src/pulseaudio/PulseAudioClient.cpp
++++ b/src/pulseaudio/PulseAudioClient.cpp
+@@ -144,8 +144,41 @@ namespace MagicPodsCore
+                 self);
+ 
+             }
++            else if (facility == PA_SUBSCRIPTION_EVENT_SINK_INPUT) {
++                if (type == PA_SUBSCRIPTION_EVENT_REMOVE) {
++                    self->RemoveSinkInput(idx);
++                } else if (type == PA_SUBSCRIPTION_EVENT_NEW || type == PA_SUBSCRIPTION_EVENT_CHANGE) {
++                    pa_operation* op = pa_context_get_sink_input_info(
++                        c,
++                        idx,
++                        [](pa_context*, const pa_sink_input_info* info, int eol, void* userdata) {
++                            if (eol || !info) return;
++                            static_cast<PulseAudioClient*>(userdata)->UpdateSinkInput(info);
++                        },
++                        self);
++                    if (op)
++                        pa_operation_unref(op);
++                }
++            }
+         }, this);
+-        pa_context_subscribe(ctx, static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_CARD), nullptr, nullptr);
++        pa_context_subscribe(
++            ctx,
++            static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_CARD | PA_SUBSCRIPTION_MASK_SINK_INPUT),
++            nullptr,
++            nullptr);
++
++        // Seed currently active sink inputs silently so pre-existing idle streams
++        // (e.g. background ALSA apps) do not emit a false playback-start event.
++        if (pa_operation* listOp = pa_context_get_sink_input_info_list(
++                ctx,
++                [](pa_context*, const pa_sink_input_info* info, int eol, void* userdata) {
++                    if (eol || !info) return;
++                    static_cast<PulseAudioClient*>(userdata)->UpdateSinkInput(info, true);
++                },
++                this))
++        {
++            pa_operation_unref(listOp);
++        }
+ 
+         th = std::thread(&PulseAudioClient::MainLoop, this);
+     }
+@@ -454,8 +487,27 @@ namespace MagicPodsCore
+                     return;
+ 
+                 auto& data = *static_cast<CallbackData*>(userdata);
+-                if (info->sink == data.SourceSinkIndex)
+-                    data.SinkInputIndexes.push_back(info->index);
++                if (info->sink != data.SourceSinkIndex)
++                    return;
++
++                // Never drag internal PipeWire filter-chain outputs (no PA client),
++                // SpatialPods' output, or Blip's idle ALSA streams onto AirPods.
++                if (info->client == PA_INVALID_INDEX)
++                    return;
++                if (info->proplist)
++                {
++                    const char* node = pa_proplist_gets(info->proplist, "node.name");
++                    const char* app = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_NAME);
++                    if (node && (std::string_view{node} == "spatialpods_output" ||
++                                 std::string_view{node}.rfind("effect_output.", 0) == 0 ||
++                                 std::string_view{node} == "alsa_playback.blip" ||
++                                 std::string_view{node} == "pods_a2dp_keepalive"))
++                        return;
++                    if (app && std::string_view{app}.find("[blip]") != std::string_view::npos)
++                        return;
++                }
++
++                data.SinkInputIndexes.push_back(info->index);
+             },
+             &callbackData);
+ 
+@@ -526,6 +578,12 @@ namespace MagicPodsCore
+ 
+     bool PulseAudioClient::SwitchToCard(const CardInfo& card)
+     {
++        if (GetSinkInfoByName("spatialpods_virtual_71").has_value())
++        {
++            Logger::Info("SpatialPods virtual sink active, skipping direct switch to %s", card.name.c_str());
++            return true;
++        }
++
+         auto defaultSinkName = GetDefaultSinkName();
+         if (!defaultSinkName.has_value())
+             return false;
+@@ -668,6 +726,186 @@ namespace MagicPodsCore
+         return callbackData.Application;
+     }
+ 
++    bool PulseAudioClient::IsAutoSwitchTriggerStream(const SinkInputInfo& info)
++    {
++        if (!info.hasClient || info.corked || info.muted)
++            return false;
++
++        auto toLower = [](std::string value) {
++            std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
++                return static_cast<char>(std::tolower(c));
++            });
++            return value;
++        };
++
++        const std::string role = toLower(info.mediaRole);
++        if (role == "event" || role == "notification")
++            return false;
++
++        const std::string app = toLower(info.applicationName);
++        if (app == "libcanberra" || app == "notification" || app == "speech-dispatcher-dummy" ||
++            app == "pods" ||
++            app.find("spatialpods") != std::string::npos ||
++            app.find("[blip]") != std::string::npos)
++            return false;
++
++        const std::string node = toLower(info.nodeName);
++        if (node == "spatialpods_output" || node == "pods_a2dp_keepalive" ||
++            node == "alsa_playback.blip" ||
++            node.rfind("effect_output.", 0) == 0 ||
++            node.find("spatializer") != std::string::npos ||
++            node.find("spatialpods") != std::string::npos)
++            return false;
++
++        const std::string media = toLower(info.mediaName);
++        if (media == "pods_a2dp_keepalive" || media.find("spatialpods") != std::string::npos)
++            return false;
++
++        return true;
++    }
++
++    bool PulseAudioClient::HasActivePlayback() const
++    {
++        std::lock_guard<std::mutex> lock(_sinkInputsMutex);
++        return _playbackActive;
++    }
++
++    bool PulseAudioClient::IsTriggerStreamActive(uint32_t index) const
++    {
++        std::lock_guard<std::mutex> lock(_sinkInputsMutex);
++        auto it = _sinkInputs.find(index);
++        return it != _sinkInputs.end() && IsAutoSwitchTriggerStream(it->second);
++    }
++
++    bool PulseAudioClient::HasActiveCaptureForCard(const std::string& cardName)
++    {
++        TemporaryPulseConnection connection{};
++        if (!connection.Connect("MagicPodsCore-CaptureCheck"))
++            return false;
++
++        struct SourceData
++        {
++            const std::string& CardName;
++            std::vector<uint32_t> SourceIndexes{};
++        } sourceData{cardName};
++
++        auto srcOp = pa_context_get_source_info_list(
++            connection.Context,
++            [](pa_context*, const pa_source_info* info, int eol, void* userdata)
++            {
++                if (eol || !info)
++                    return;
++                auto& data = *static_cast<SourceData*>(userdata);
++                const char* devName = info->proplist ? pa_proplist_gets(info->proplist, "device.name") : nullptr;
++                const std::string_view name = info->name ? std::string_view{info->name} : std::string_view{};
++                const bool matchesCard = (devName && data.CardName == devName) ||
++                                         name.find("magicpods") != std::string_view::npos;
++                if (matchesCard && info->monitor_of_sink == PA_INVALID_INDEX)
++                    data.SourceIndexes.push_back(info->index);
++            },
++            &sourceData);
++
++        if (!connection.Wait(srcOp) || sourceData.SourceIndexes.empty())
++            return false;
++
++        struct OutputData
++        {
++            const std::vector<uint32_t>& Sources;
++            bool Active{false};
++        } outputData{sourceData.SourceIndexes, false};
++
++        auto outOp = pa_context_get_source_output_info_list(
++            connection.Context,
++            [](pa_context*, const pa_source_output_info* info, int eol, void* userdata)
++            {
++                if (eol || !info || info->corked || info->mute)
++                    return;
++                auto& data = *static_cast<OutputData*>(userdata);
++                if (std::find(data.Sources.begin(), data.Sources.end(), info->source) != data.Sources.end())
++                    data.Active = true;
++            },
++            &outputData);
++
++        if (!connection.Wait(outOp))
++            return false;
++        return outputData.Active;
++    }
++
++    void PulseAudioClient::UpdateSinkInput(const pa_sink_input_info* info, bool fromSeed)
++    {
++        if (!info)
++            return;
++
++        SinkInputInfo entry{};
++        entry.index = info->index;
++        entry.sink = info->sink;
++        entry.hasClient = info->client != PA_INVALID_INDEX;
++        entry.corked = info->corked != 0;
++        entry.muted = info->mute != 0;
++        if (info->proplist)
++        {
++            if (const char* app = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_NAME))
++                entry.applicationName = app;
++            if (const char* role = pa_proplist_gets(info->proplist, PA_PROP_MEDIA_ROLE))
++                entry.mediaRole = role;
++            if (const char* bin = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_PROCESS_BINARY))
++                entry.processBinary = bin;
++            if (const char* media = pa_proplist_gets(info->proplist, PA_PROP_MEDIA_NAME))
++                entry.mediaName = media;
++            if (const char* node = pa_proplist_gets(info->proplist, "node.name"))
++                entry.nodeName = node;
++        }
++
++        const uint32_t streamIndex = entry.index;
++        const bool nowTrigger = IsAutoSwitchTriggerStream(entry);
++        bool streamJustStarted = false;
++        bool changed = false;
++        bool nowActive = false;
++        {
++            std::lock_guard<std::mutex> lock(_sinkInputsMutex);
++            auto it = _sinkInputs.find(streamIndex);
++            const bool wasTrigger = (it != _sinkInputs.end()) && IsAutoSwitchTriggerStream(it->second);
++            streamJustStarted = !fromSeed && !wasTrigger && nowTrigger;
++
++            _sinkInputs[streamIndex] = std::move(entry);
++            nowActive = std::any_of(_sinkInputs.begin(), _sinkInputs.end(), [](const auto& kv) {
++                return IsAutoSwitchTriggerStream(kv.second);
++            });
++            if (nowActive != _playbackActive)
++            {
++                _playbackActive = nowActive;
++                changed = true;
++            }
++        }
++
++        if (changed)
++            _onPlaybackActiveChangedEvent.FireEvent(nowActive);
++        if (streamJustStarted)
++            _onPlaybackStreamStartedEvent.FireEvent(streamIndex);
++    }
++
++    void PulseAudioClient::RemoveSinkInput(uint32_t index)
++    {
++        bool changed = false;
++        bool nowActive = false;
++        {
++            std::lock_guard<std::mutex> lock(_sinkInputsMutex);
++            if (_sinkInputs.erase(index) == 0)
++                return;
++            nowActive = std::any_of(_sinkInputs.begin(), _sinkInputs.end(), [](const auto& kv) {
++                return IsAutoSwitchTriggerStream(kv.second);
++            });
++            if (nowActive != _playbackActive)
++            {
++                _playbackActive = nowActive;
++                changed = true;
++            }
++        }
++
++        if (changed)
++            _onPlaybackActiveChangedEvent.FireEvent(nowActive);
++    }
++
+     std::string PulseAudioClient::GetNameFromMac(const std::string &mac)
+     {
+         std::string name = mac;
+diff --git a/src/pulseaudio/PulseAudioClient.h b/src/pulseaudio/PulseAudioClient.h
+index 2b51d02..f78ed24 100644
+--- a/src/pulseaudio/PulseAudioClient.h
++++ b/src/pulseaudio/PulseAudioClient.h
+@@ -11,11 +11,26 @@
+ #include <optional>
+ #include <chrono>
+ #include <atomic>
++#include <map>
++#include <mutex>
+ #include <thread>
+ #include "Event.h"
+ 
+ namespace MagicPodsCore{
+ 
++    struct SinkInputInfo {
++        uint32_t index{PA_INVALID_INDEX};
++        uint32_t sink{PA_INVALID_INDEX};
++        bool hasClient{true};
++        bool corked{true};
++        bool muted{false};
++        std::string applicationName;
++        std::string mediaRole;
++        std::string processBinary;
++        std::string mediaName;
++        std::string nodeName;
++    };
++
+     struct CardInfo {
+         uint32_t index{PA_INVALID_INDEX};
+         std::string name;
+@@ -68,8 +83,23 @@ namespace MagicPodsCore{
+             Event<CardInfo>& GatAudioCardPropertyChangedEvent() {
+                 return _onAudioCardPropertyChangedEvent;
+             }
++            Event<bool>& GetPlaybackActiveChangedEvent() {
++                return _onPlaybackActiveChangedEvent;
++            }
++            Event<uint32_t>& GetPlaybackStreamStartedEvent() {
++                return _onPlaybackStreamStartedEvent;
++            }
++            bool HasActivePlayback() const;
++            bool IsTriggerStreamActive(uint32_t index) const;
++            bool HasActiveCaptureForCard(const std::string& cardName);
++            static bool IsAutoSwitchTriggerStream(const SinkInputInfo& info);
+         private:
+             Event<CardInfo> _onAudioCardPropertyChangedEvent{};
++            Event<bool> _onPlaybackActiveChangedEvent{};
++            Event<uint32_t> _onPlaybackStreamStartedEvent{};
++            mutable std::mutex _sinkInputsMutex{};
++            std::map<uint32_t, SinkInputInfo> _sinkInputs{};
++            bool _playbackActive{false};
+             std::atomic<bool> ready{false};
+             std::atomic<bool> stop{false};
+             std::thread th;
+@@ -79,6 +109,8 @@ namespace MagicPodsCore{
+             void StopLoop();
+             bool WaitReady(std::chrono::milliseconds timeout = std::chrono::seconds(3));
+             bool SwitchOutput(const SinkInfo& source, const SinkInfo& destination);
++            void UpdateSinkInput(const pa_sink_input_info* info, bool fromSeed = false);
++            void RemoveSinkInput(uint32_t index);
+             void Free();
+ 
+     };
+diff --git a/src/tests/TestsAapBle.cpp b/src/tests/TestsAapBle.cpp
+index 755db5a..6129b3d 100644
+--- a/src/tests/TestsAapBle.cpp
++++ b/src/tests/TestsAapBle.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "TestsAapBle.h"
+ #include "device/capabilities/aap/AppAnimationCapability.h"
++#include "device/capabilities/aap/AapAutoSwitchCapability.h"
+ #include "device/capabilities/aap/AapHighResolutionMicrophoneCapability.h"
+ #include "device/capabilities/aap/AapCustomEqCapability.h"
+ #include "device/capabilities/aap/AapStemControlCapability.h"
+@@ -74,6 +75,10 @@ TestsAapBle::TestsAapBle()
+     Test("TestPressAndHoldAirPodModeWatcher", TestPressAndHoldAirPodModeWatcher());
+     Test("TestPressAndHoldAirPodModeAnc", TestPressAndHoldAirPodModeAnc());
+     Test("TestStemControlPackets", TestStemControlPackets());
++    Test("TestBleInEarDetection", TestBleInEarDetection());
++    Test("TestAutoSwitchStreamFilter", TestAutoSwitchStreamFilter());
++    Test("TestAutoSwitchStateMachine", TestAutoSwitchStateMachine());
++    Test("TestAutoSwitchTipiPackets", TestAutoSwitchTipiPackets());
+ }
+ 
+ bool TestsAapBle::TestMicrophoneWatcherDemux()
+@@ -845,6 +850,226 @@ bool TestsAapBle::TestPrivateAirPods2_8(const std::string &enc)
+     return (actual.has_value() && actual.value() == expected);
+ }
+ 
++bool TestsAapBle::TestBleInEarDetection()
++{
++    // AirPods Max worn (utp=0x22, capCount=0x00) -> true
++    auto maxInEar = AppAnimationCapability::ParseBleInEar(
++        StringUtils::HexStringToBytes("0719010a20220580000f45e80d9bb8e51897326a99455bb1cff367"),
++        static_cast<unsigned short>(AapModelIds::airpodsmax));
++
++    // AirPods Max popup (utp=0x02, capCount=0x82) -> false
++    auto maxPopup = AppAnimationCapability::ParseBleInEar(
++        StringUtils::HexStringToBytes("0719010a20020480820f400185c65a0aff9097826bd7c542e1cc55"),
++        static_cast<unsigned short>(AapModelIds::airpodsmax));
++
++    // AirPods 2 in ear (utp=0x53: bit 1 set, bit 2 clear) -> true
++    auto pods2InEar = AppAnimationCapability::ParseBleInEar(
++        StringUtils::HexStringToBytes("0719010f2053a9960200050185c65a0aff9097826bd7c542e1cc55"),
++        static_cast<unsigned short>(AapModelIds::airpods2));
++
++    // AirPods 2 both in case (utp=0x75: bit 2 set) -> false
++    auto pods2InCase = AppAnimationCapability::ParseBleInEar(
++        StringUtils::HexStringToBytes("0719010f2075aab7010000fc5e182d7502ec13733292d933061b3c"),
++        static_cast<unsigned short>(AapModelIds::airpods2));
++
++    // AirPods 2 out of case but not worn (utp=0x21) -> false
++    auto pods2NotWorn = AppAnimationCapability::ParseBleInEar(
++        StringUtils::HexStringToBytes("0719010f2021998f0100044f8e71ff6d69604976eb7eb8cc959e59"),
++        static_cast<unsigned short>(AapModelIds::airpods2));
++
++    return maxInEar.has_value() && maxInEar.value() &&
++           maxPopup.has_value() && !maxPopup.value() &&
++           pods2InEar.has_value() && pods2InEar.value() &&
++           pods2InCase.has_value() && !pods2InCase.value() &&
++           pods2NotWorn.has_value() && !pods2NotWorn.value();
++}
++
++bool TestsAapBle::TestAutoSwitchStreamFilter()
++{
++    SinkInputInfo gameStream{};
++    gameStream.corked = false;
++    gameStream.muted = false;
++    gameStream.applicationName = "Hollow Knight";
++    gameStream.mediaRole = "game";
++
++    SinkInputInfo corkedStream = gameStream;
++    corkedStream.corked = true;
++
++    SinkInputInfo mutedStream = gameStream;
++    mutedStream.muted = true;
++
++    SinkInputInfo uiClick{};
++    uiClick.corked = false;
++    uiClick.muted = false;
++    uiClick.applicationName = "Steam";
++    uiClick.mediaRole = "event";
++
++    SinkInputInfo notifyDaemon{};
++    notifyDaemon.corked = false;
++    notifyDaemon.muted = false;
++    notifyDaemon.applicationName = "libcanberra";
++
++    SinkInputInfo spatialPodsOutput{};
++    spatialPodsOutput.corked = false;
++    spatialPodsOutput.muted = false;
++    spatialPodsOutput.nodeName = "spatialpods_output";
++    spatialPodsOutput.mediaName = "SpatialPods Virtual 7.1";
++
++    SinkInputInfo podsKeepalive{};
++    podsKeepalive.corked = false;
++    podsKeepalive.muted = false;
++    podsKeepalive.applicationName = "pods";
++    podsKeepalive.nodeName = "pods_a2dp_keepalive";
++
++    SinkInputInfo blipIdle{};
++    blipIdle.corked = false;
++    blipIdle.muted = false;
++    blipIdle.applicationName = "PipeWire ALSA [blip]";
++    blipIdle.nodeName = "alsa_playback.blip";
++
++    SinkInputInfo effectOutput{};
++    effectOutput.corked = false;
++    effectOutput.muted = false;
++    effectOutput.nodeName = "effect_output.spatializer";
++    effectOutput.mediaName = "Virtual Headphone Surround";
++
++    SinkInputInfo clientlessFilter = gameStream;
++    clientlessFilter.hasClient = false;
++
++    return PulseAudioClient::IsAutoSwitchTriggerStream(gameStream) &&
++           !PulseAudioClient::IsAutoSwitchTriggerStream(corkedStream) &&
++           !PulseAudioClient::IsAutoSwitchTriggerStream(mutedStream) &&
++           !PulseAudioClient::IsAutoSwitchTriggerStream(uiClick) &&
++           !PulseAudioClient::IsAutoSwitchTriggerStream(notifyDaemon) &&
++           !PulseAudioClient::IsAutoSwitchTriggerStream(spatialPodsOutput) &&
++           !PulseAudioClient::IsAutoSwitchTriggerStream(podsKeepalive) &&
++           !PulseAudioClient::IsAutoSwitchTriggerStream(blipIdle) &&
++           !PulseAudioClient::IsAutoSwitchTriggerStream(effectOutput) &&
++           !PulseAudioClient::IsAutoSwitchTriggerStream(clientlessFilter);
++}
++
++bool TestsAapBle::TestAutoSwitchStateMachine()
++{
++    using Clock = AapAutoSwitchStateMachine::Clock;
++    AapAutoSwitchStateMachine sm{};
++    AapAutoSwitchSettings settings{};
++    settings.enabled = true;
++    settings.requireInEarBle = true;
++    settings.pauseOnExternalTakeover = true;
++
++    const auto t0 = Clock::now();
++
++    // Stream starts -> must wait for debounce (250ms)
++    sm.OnStreamStarted(101, t0);
++    if (sm.ShouldTriggerTakeover(settings, false, true, true, t0 + std::chrono::milliseconds(100)))
++        return false;
++
++    // Must still be active after debounce, and requires BLE in-ear when requireInEarBle=true
++    if (sm.ShouldTriggerTakeover(settings, false, false, true, t0 + std::chrono::milliseconds(300)))
++        return false;
++    if (sm.ShouldTriggerTakeover(settings, false, true, false, t0 + std::chrono::milliseconds(300)))
++        return false;
++    if (!sm.ShouldTriggerTakeover(settings, false, true, true, t0 + std::chrono::milliseconds(300)))
++        return false;
++
++    // Never triggers if already connected or disabled
++    if (sm.ShouldTriggerTakeover(settings, true, true, true, t0 + std::chrono::milliseconds(300)))
++        return false;
++    AapAutoSwitchSettings disabled = settings;
++    disabled.enabled = false;
++    if (sm.ShouldTriggerTakeover(disabled, false, true, true, t0 + std::chrono::milliseconds(300)))
++        return false;
++
++    // While takeover is in flight, do not double-trigger
++    sm.OnTakeoverStarted();
++    if (sm.ShouldTriggerTakeover(settings, false, true, true, t0 + std::chrono::milliseconds(400)))
++        return false;
++    sm.OnConnected();
++
++    // External Apple takeover: enforces cooldown (5s) AND rejects pre-existing streams
++    const auto t1 = t0 + std::chrono::seconds(5);
++    sm.OnExternalTakeover(t1);
++    if (sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(3)))
++        return false;
++    if (sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(20)))
++        return false;
++
++    // A new stream starting during cooldown is rejected until cooldown expires, then a fresh start works
++    sm.OnStreamStarted(102, t1 + std::chrono::seconds(2));
++    if (sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(3)))
++        return false;
++    sm.OnStreamStarted(103, t1 + std::chrono::seconds(6));
++    if (!sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(7)))
++        return false;
++
++    // Failed takeover applies backoff (15s) and requires a new stream start
++    sm.OnTakeoverStarted();
++    sm.OnTakeoverAttemptFinished(false, t1 + std::chrono::seconds(8));
++    if (sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(15)))
++        return false;
++    sm.OnStreamStarted(104, t1 + std::chrono::seconds(15));
++    if (sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(16)))
++        return false;
++    if (!sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(24)))
++        return false;
++
++    return true;
++}
++
++bool TestsAapBle::TestAutoSwitchTipiPackets()
++{
++    const auto ownsTrue = AapAutoSwitchCapability::BuildOwnsConnectionPacket(true);
++    const auto ownsFalse = AapAutoSwitchCapability::BuildOwnsConnectionPacket(false);
++    if (AapAutoSwitchCapability::ParseOwnsConnectionControl(ownsTrue) != std::optional<bool>{true})
++        return false;
++    if (AapAutoSwitchCapability::ParseOwnsConnectionControl(ownsFalse) != std::optional<bool>{false})
++        return false;
++
++    // 0x2E CONNECTED_DEVICES: 1 peer AA:BB:CC:DD:EE:FF + info1/info2
++    const std::vector<unsigned char> connectedPkt{
++        0x04, 0x00, 0x04, 0x00, 0x2E, 0x00, 0x00, 0x00, 0x01,
++        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02
++    };
++    const auto peers = AapAutoSwitchCapability::ParseConnectedDevicesPacket(connectedPkt);
++    if (peers.size() != 1 || peers[0] != "AA:BB:CC:DD:EE:FF")
++        return false;
++
++    // 0x0E AUDIO_SOURCE: reversed MAC + type 0x02 (MEDIA)
++    const std::vector<unsigned char> audioSrcPkt{
++        0x04, 0x00, 0x04, 0x00, 0x0E, 0x00,
++        0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x02
++    };
++    const auto audioSrc = AapAutoSwitchCapability::ParseAudioSourcePacket(audioSrcPkt);
++    if (!audioSrc.has_value() || audioSrc->first != "AA:BB:CC:DD:EE:FF" || audioSrc->second != 0x02)
++        return false;
++
++    // 0x10 Hijack packet length & header check (matches OPACK 98-byte payload)
++    const auto hijack = AapAutoSwitchCapability::BuildTipiHijackPacket("AA:BB:CC:DD:EE:FF");
++    if (hijack.size() != 112 || hijack[4] != 0x10 || hijack[6] != 0xFF || hijack[11] != 0xAA || hijack[12] != 0x62)
++        return false;
++
++    // 0x11 SMART_ROUTING_RESP ownership release detection
++    std::vector<unsigned char> releaseResp = hijack;
++    releaseResp[4] = 0x11;
++    if (!AapAutoSwitchCapability::IsSmartRoutingOwnershipRelease(releaseResp))
++        return false;
++
++    // 0x10 NewDevice & AddDevice & MediaInfo packets
++    const auto newDev = AapAutoSwitchCapability::BuildTipiNewDevicePacket("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF");
++    const auto addDev = AapAutoSwitchCapability::BuildTipiAddDevicePacket("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF");
++    const auto mediaYes = AapAutoSwitchCapability::BuildTipiMediaInfoPacket("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF", true);
++    const auto mediaNo = AapAutoSwitchCapability::BuildTipiMediaInfoPacket("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF", false);
++    if (newDev.empty() || addDev.empty() || mediaYes.empty() || mediaNo.empty())
++        return false;
++    if (newDev[12] != static_cast<unsigned char>(newDev.size() - 14) ||
++        addDev[12] != static_cast<unsigned char>(addDev.size() - 14) ||
++        mediaYes[12] != static_cast<unsigned char>(mediaYes.size() - 14) ||
++        mediaNo[12] != static_cast<unsigned char>(mediaNo.size() - 14))
++        return false;
++
++    return true;
++}
++
+ void TestsAapBle::Test(const char *name, bool b)
+ {
+     int spaceCount = 50 - std::strlen(name);
+diff --git a/src/tests/TestsAapBle.h b/src/tests/TestsAapBle.h
+index 7cf9631..6ce7647 100644
+--- a/src/tests/TestsAapBle.h
++++ b/src/tests/TestsAapBle.h
+@@ -46,7 +46,11 @@ namespace MagicPodsCore
+         bool TestPressAndHoldAirPodMode();
+         bool TestPressAndHoldAirPodModeWatcher();
+         bool TestPressAndHoldAirPodModeAnc();
+-        bool TestStemControlPackets();        
++        bool TestStemControlPackets();
++        bool TestBleInEarDetection();
++        bool TestAutoSwitchStreamFilter();
++        bool TestAutoSwitchStateMachine();
++        bool TestAutoSwitchTipiPackets();
+         void Test(const char *name, bool b);
+ 
+     public:
