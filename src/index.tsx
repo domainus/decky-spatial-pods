@@ -20,6 +20,8 @@ interface DaemonConfig {
   mode: SpatialMode;
   hrtf_profile: string;
   anchor: TrackingAnchor;
+  smart_auto_recenter: boolean;
+  auto_recenter_delay_secs: number;
   auto_recenter_secs: number;
   tracking_gain: number;
   speaker_radius: number;
@@ -58,6 +60,7 @@ interface PoseTelemetry {
   pitch_deg: number;
   roll_deg: number;
   calibrated: boolean;
+  recentering: boolean;
   packets_per_sec: number;
 }
 
@@ -99,11 +102,6 @@ const MODE_OPTIONS: Array<{ data: SpatialMode; label: string }> = [
   { data: "head_tracked", label: "Head-Tracked Spatial (7.1 + IMU)" },
 ];
 
-const ANCHOR_OPTIONS: Array<{ data: TrackingAnchor; label: string }> = [
-  { data: "fixed_screen", label: "Fixed Screen (TV / Steam Machine)" },
-  { data: "auto_recenter", label: "Auto-Recenter (Handheld / Steam Deck)" },
-];
-
 const IMU_SOURCE_OPTIONS: Array<{ data: ImuSourceMode; label: string }> = [
   { data: "auto", label: "Auto (MagicPodsCore → Direct L2CAP)" },
   { data: "magic_pods", label: "MagicPodsCore IMU Socket" },
@@ -126,9 +124,14 @@ function Content() {
   const debounceRef = useRef<number | null>(null);
 
   const refresh = useCallback(async () => {
+    if (debounceRef.current !== null) {
+      return;
+    }
     try {
       const data = await getStatusRpc();
-      setResp(data);
+      if (debounceRef.current === null) {
+        setResp(data);
+      }
     } catch (err) {
       setResp({ ok: false, error: String(err) });
     }
@@ -308,9 +311,14 @@ function Content() {
           <PanelSectionRow>
             <div style={{ fontSize: "12px", opacity: 0.85, display: "flex", flexDirection: "column", gap: "2px" }}>
               <div>
-                Pose: Yaw {st?.pose.yaw_deg.toFixed(1) ?? "0.0"}° · Pitch{" "}
-                {st?.pose.pitch_deg.toFixed(1) ?? "0.0"}° · Roll{" "}
-                {st?.pose.roll_deg.toFixed(1) ?? "0.0"}°
+                Pose: Yaw {st?.pose.yaw_deg.toFixed(1) ?? "0.0"}°
+                {!(cfg.horizon_lock ?? true) && (
+                  <>
+                    {" "}· Pitch {st?.pose.pitch_deg.toFixed(1) ?? "0.0"}° · Roll{" "}
+                    {st?.pose.roll_deg.toFixed(1) ?? "0.0"}°
+                  </>
+                )}
+                {st?.pose.recentering ? " (recentering…)" : ""}
               </div>
               <div style={{ opacity: 0.75 }}>
                 IMU: {st?.active_imu_source ?? "none"} (
@@ -320,26 +328,43 @@ function Content() {
           </PanelSectionRow>
 
           <PanelSectionRow>
-            <DropdownItem
-              label="Tracking Anchor"
-              rgOptions={ANCHOR_OPTIONS}
-              selectedOption={cfg.anchor}
-              onChange={(opt) => void updateConfig({ anchor: opt.data })}
+            <ToggleField
+              label="Smart Auto-Recenter"
+              description="Locks during quick glances; glides to center when you settle at a new angle"
+              checked={cfg.smart_auto_recenter ?? cfg.anchor === "auto_recenter"}
+              onChange={(checked) => void updateConfig({ smart_auto_recenter: checked })}
             />
           </PanelSectionRow>
 
-          {cfg.anchor === "auto_recenter" && (
-            <PanelSectionRow>
-              <SliderField
-                label="Auto-Recenter Speed (s)"
-                value={cfg.auto_recenter_secs}
-                min={2}
-                max={20}
-                step={1}
-                showValue
-                onChange={(val) => updateSliderConfig({ auto_recenter_secs: val })}
-              />
-            </PanelSectionRow>
+          {(cfg.smart_auto_recenter ?? cfg.anchor === "auto_recenter") && (
+            <>
+              <PanelSectionRow>
+                <SliderField
+                  label="Hold-Still Delay"
+                  description="Seconds held steady before recentering starts"
+                  value={cfg.auto_recenter_delay_secs ?? 3.0}
+                  min={1.0}
+                  max={8.0}
+                  step={0.5}
+                  showValue
+                  valueSuffix="s"
+                  onChange={(val) => updateSliderConfig({ auto_recenter_delay_secs: val })}
+                />
+              </PanelSectionRow>
+              <PanelSectionRow>
+                <SliderField
+                  label="Recenter Glide"
+                  description="How smoothly the soundstage glides to your new gaze"
+                  value={cfg.auto_recenter_secs ?? 4.0}
+                  min={1.5}
+                  max={12.0}
+                  step={0.5}
+                  showValue
+                  valueSuffix="s"
+                  onChange={(val) => updateSliderConfig({ auto_recenter_secs: val })}
+                />
+              </PanelSectionRow>
+            </>
           )}
 
           <PanelSectionRow>
@@ -380,13 +405,15 @@ function Content() {
             />
           </PanelSectionRow>
 
-          <PanelSectionRow>
-            <ToggleField
-              label="Invert Pitch"
-              checked={cfg.invert_pitch}
-              onChange={(checked) => void updateConfig({ invert_pitch: checked })}
-            />
-          </PanelSectionRow>
+          {!(cfg.horizon_lock ?? true) && (
+            <PanelSectionRow>
+              <ToggleField
+                label="Invert Pitch"
+                checked={cfg.invert_pitch}
+                onChange={(checked) => void updateConfig({ invert_pitch: checked })}
+              />
+            </PanelSectionRow>
+          )}
         </PanelSection>
       )}
 

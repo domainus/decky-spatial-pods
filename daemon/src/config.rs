@@ -49,6 +49,8 @@ pub struct DaemonConfig {
     pub mode: SpatialMode,
     pub hrtf_profile: String,
     pub anchor: TrackingAnchor,
+    pub smart_auto_recenter: bool,
+    pub auto_recenter_delay_secs: f32,
     pub auto_recenter_secs: f32,
     pub tracking_gain: f32,
     pub speaker_radius: f32,
@@ -69,7 +71,9 @@ impl Default for DaemonConfig {
             mode: SpatialMode::Off,
             hrtf_profile: "sadie_h20".to_string(),
             anchor: TrackingAnchor::FixedScreen,
-            auto_recenter_secs: 8.0,
+            smart_auto_recenter: true,
+            auto_recenter_delay_secs: 3.0,
+            auto_recenter_secs: 4.0,
             tracking_gain: 1.0,
             speaker_radius: 2.5,
             room_ambience: 0.10,
@@ -112,6 +116,7 @@ pub struct PoseTelemetry {
     pub pitch_deg: f32,
     pub roll_deg: f32,
     pub calibrated: bool,
+    pub recentering: bool,
     pub packets_per_sec: f32,
 }
 

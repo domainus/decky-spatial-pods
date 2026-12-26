@@ -22,7 +22,7 @@ use crate::config::{
 use crate::magicpods::{
     spawn_magicpods_imu_listener, spawn_magicpods_ws_client, MagicPodsCommand, MagicPodsSnapshot,
 };
-use crate::math::{rotated_speakers_71, static_speakers_71, HeadTrackerFilter};
+use crate::math::{rotated_speakers_71, static_speakers_71, HeadTrackerFilter, SmartRecenterParams};
 use crate::opentrack::run_opentrack_listener;
 use crate::pipewire::{cleanup_stale_filter_chains, find_bluetooth_sink_for_mac, PipeWireEngine};
 
@@ -68,6 +68,13 @@ impl RuntimeState {
     fn current_status(&mut self) -> DaemonStatus {
         let mp = self.magicpods_rx.borrow().clone();
         let profiles = discover_profiles(&self.assets_dir);
+        let mut pose = self.pose;
+        if let Some(last) = self.last_imu_sample {
+            if last.elapsed() > Duration::from_millis(1500) {
+                pose.packets_per_sec = 0.0;
+                pose.recentering = false;
+            }
+        }
         DaemonStatus {
             config: self.config.clone(),
             pipewire_active: self.pw.is_active(),
@@ -76,7 +83,7 @@ impl RuntimeState {
             magicpods_connected: mp.connected,
             active_imu_source: self.active_imu_source.clone(),
             active_device: mp.active_device,
-            pose: self.pose,
+            pose,
             profiles,
             last_error: self.last_error.clone(),
         }
@@ -256,16 +263,18 @@ impl RuntimeState {
             self.sample_window_start = now;
         }
 
-        let auto_tau = match self.config.anchor {
-            TrackingAnchor::AutoRecenter => Some(self.config.auto_recenter_secs),
-            TrackingAnchor::FixedScreen => None,
+        let recenter_params = SmartRecenterParams {
+            enabled: self.config.smart_auto_recenter
+                || self.config.anchor == TrackingAnchor::AutoRecenter,
+            delay_secs: self.config.auto_recenter_delay_secs,
+            glide_secs: self.config.auto_recenter_secs,
         };
 
         let (yaw, pitch, roll, changed) = if let Some(q) = sample.quat {
             self.tracker.update_quat(
                 q,
                 dt,
-                auto_tau,
+                recenter_params,
                 self.config.invert_yaw,
                 self.config.invert_pitch,
             )
@@ -281,13 +290,14 @@ impl RuntimeState {
                 sample.pitch_deg
             };
             self.tracker
-                .update(raw_yaw, raw_pitch, sample.roll_deg, dt, auto_tau)
+                .update(raw_yaw, raw_pitch, sample.roll_deg, dt, recenter_params)
         };
 
         self.pose.yaw_deg = yaw;
         self.pose.pitch_deg = if self.config.horizon_lock { 0.0 } else { pitch };
         self.pose.roll_deg = if self.config.horizon_lock { 0.0 } else { roll };
         self.pose.calibrated = self.tracker.is_calibrated();
+        self.pose.recentering = self.tracker.is_recentering();
 
         // Cap PipeWire convolver reloads to ~25 Hz (40ms) and skip unchanged Radius.
         // Only mark the pose as sent when we actually push it to PipeWire so final resting

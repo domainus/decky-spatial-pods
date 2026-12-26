@@ -14,7 +14,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "mode": "off",
     "hrtf_profile": "sadie_h20",
     "anchor": "fixed_screen",
-    "auto_recenter_secs": 8.0,
+    "smart_auto_recenter": True,
+    "auto_recenter_delay_secs": 3.0,
+    "auto_recenter_secs": 4.0,
     "tracking_gain": 1.0,
     "speaker_radius": 2.5,
     "room_ambience": 0.10,
@@ -209,26 +211,40 @@ class Plugin:
             "config_path": str(conf_path),
         }
 
+    async def _sync_config_with_retry(self, attempts: int = 30) -> Dict[str, Any]:
+        last_err = "daemon socket timed out"
+        for _ in range(attempts):
+            try:
+                resp = self._send_ipc(
+                    {"cmd": "set_config", "config": self._effective_config()},
+                    timeout=1.0,
+                )
+                if resp.get("ok"):
+                    return resp
+                last_err = str(resp.get("error") or last_err)
+            except Exception as exc:
+                last_err = str(exc)
+            await asyncio.sleep(0.15)
+        return {"ok": False, "error": last_err}
+
+    def _decorate(self, resp: Dict[str, Any]) -> Dict[str, Any]:
+        resp["use_per_game"] = self._state.get("use_per_game", False)
+        resp["active_app_id"] = self._active_app_id
+        resp["has_game_override"] = bool(
+            self._active_app_id
+            and self._active_app_id in self._state.get("per_game", {})
+        )
+        resp["bluez"] = self._check_bluez_device_id()
+        return resp
+
     # --- Decky lifecycle ---
 
     async def _main(self) -> None:
         self._load_settings()
         if self._start_daemon():
-            synced = False
-            for _ in range(30):
-                try:
-                    resp = self._send_ipc(
-                        {"cmd": "set_config", "config": self._effective_config()},
-                        timeout=1.0,
-                    )
-                    if resp.get("ok"):
-                        synced = True
-                        break
-                except Exception:
-                    pass
-                await asyncio.sleep(0.15)
-            if not synced:
-                decky.logger.warning("Initial config sync timed out waiting for daemon socket")
+            resp = await self._sync_config_with_retry(attempts=30)
+            if not resp.get("ok"):
+                decky.logger.warning(f"Initial config sync failed: {resp.get('error')}")
 
     async def _unload(self) -> None:
         self._stop_daemon()
@@ -251,17 +267,16 @@ class Plugin:
             resp = self._send_ipc({"cmd": "get_status"})
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
-
-        resp["use_per_game"] = self._state.get("use_per_game", False)
-        resp["active_app_id"] = self._active_app_id
-        resp["has_game_override"] = bool(
-            self._active_app_id
-            and self._active_app_id in self._state.get("per_game", {})
-        )
-        resp["bluez"] = self._check_bluez_device_id()
-        return resp
+        return self._decorate(resp)
 
     async def set_config(self, partial: Dict[str, Any]) -> Dict[str, Any]:
+        # Keep legacy `anchor` field aligned when toggling smart_auto_recenter
+        if "smart_auto_recenter" in partial:
+            partial = dict(partial)
+            partial["anchor"] = (
+                "auto_recenter" if partial["smart_auto_recenter"] else "fixed_screen"
+            )
+
         if self._state.get("use_per_game") and self._active_app_id:
             per_game = self._state.setdefault("per_game", {})
             entry = per_game.setdefault(self._active_app_id, {})
@@ -275,16 +290,14 @@ class Plugin:
             resp = self._send_ipc({"cmd": "set_config", "config": cfg})
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
-        resp["use_per_game"] = self._state.get("use_per_game", False)
-        resp["active_app_id"] = self._active_app_id
-        resp["bluez"] = self._check_bluez_device_id()
-        return resp
+        return self._decorate(resp)
 
     async def recenter(self) -> Dict[str, Any]:
         try:
-            return self._send_ipc({"cmd": "recenter"})
+            resp = self._send_ipc({"cmd": "recenter"})
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            resp = {"ok": False, "error": str(exc)}
+        return self._decorate(resp)
 
     async def set_active_app(self, app_id: Optional[str]) -> Dict[str, Any]:
         new_id = str(app_id) if app_id else None
@@ -292,12 +305,14 @@ class Plugin:
         self._active_app_id = new_id
         try:
             if changed and self._state.get("use_per_game"):
-                return self._send_ipc(
+                resp = self._send_ipc(
                     {"cmd": "set_config", "config": self._effective_config()}
                 )
-            return self._send_ipc({"cmd": "get_status"})
+            else:
+                resp = self._send_ipc({"cmd": "get_status"})
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            resp = {"ok": False, "error": str(exc)}
+        return self._decorate(resp)
 
     async def set_use_per_game(self, enabled: bool) -> Dict[str, Any]:
         self._state["use_per_game"] = bool(enabled)
@@ -311,22 +326,12 @@ class Plugin:
             )
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
-        resp["use_per_game"] = self._state["use_per_game"]
-        return resp
+        return self._decorate(resp)
 
     async def restart_daemon(self) -> Dict[str, Any]:
         self._stop_daemon()
         await asyncio.sleep(0.2)
-        started = self._start_daemon()
-        if started:
-            for _ in range(20):
-                if self._socket_path.exists():
-                    break
-                await asyncio.sleep(0.1)
-            try:
-                return self._send_ipc(
-                    {"cmd": "set_config", "config": self._effective_config()}
-                )
-            except Exception as exc:
-                return {"ok": False, "error": str(exc)}
-        return {"ok": False, "error": "Failed to restart spatialpods-daemon"}
+        if self._start_daemon():
+            resp = await self._sync_config_with_retry(attempts=25)
+            return self._decorate(resp)
+        return self._decorate({"ok": False, "error": "Failed to restart spatialpods-daemon"})

@@ -194,6 +194,13 @@ pub fn airpods_quat_to_ypr_deg(q: Quat) -> (f32, f32, f32) {
     (yaw, pitch, roll)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SmartRecenterParams {
+    pub enabled: bool,
+    pub delay_secs: f32,
+    pub glide_secs: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct HeadTrackerFilter {
     neutral_quat: Quat,
@@ -204,6 +211,11 @@ pub struct HeadTrackerFilter {
     neutral_pitch: f32,
     neutral_roll: f32,
     initialized: bool,
+
+    prev_raw_yaw: Option<f32>,
+    ang_vel_dps: f32,
+    still_secs: f32,
+    recentering: bool,
 
     smooth_yaw: f32,
     smooth_pitch: f32,
@@ -233,6 +245,10 @@ impl HeadTrackerFilter {
             neutral_pitch: 0.0,
             neutral_roll: 0.0,
             initialized: false,
+            prev_raw_yaw: None,
+            ang_vel_dps: 0.0,
+            still_secs: 0.0,
+            recentering: false,
             smooth_yaw: 0.0,
             smooth_pitch: 0.0,
             smooth_roll: 0.0,
@@ -247,6 +263,10 @@ impl HeadTrackerFilter {
         self.cal_accum = [0.0; 4];
         self.cal_count = 0;
         self.prev_raw_quat = None;
+        self.prev_raw_yaw = None;
+        self.ang_vel_dps = 0.0;
+        self.still_secs = 0.0;
+        self.recentering = false;
         self.smooth_yaw = 0.0;
         self.smooth_pitch = 0.0;
         self.smooth_roll = 0.0;
@@ -265,20 +285,79 @@ impl HeadTrackerFilter {
         self.initialized
     }
 
+    pub fn is_recentering(&self) -> bool {
+        self.recentering
+    }
+
+    /// Update velocity-gated stillness dwell detector using TRUE head angular speed (`head_vel_dps`),
+    /// independent of neutral glide. Returns `Some(tau_secs)` when neutral should glide toward the
+    /// current head pose, or `None` when neutral should stay locked.
+    fn compute_smart_recenter_tau(
+        &mut self,
+        rel_yaw: f32,
+        head_vel_dps: f32,
+        dt_secs: f32,
+        params: SmartRecenterParams,
+    ) -> Option<f32> {
+        if !params.enabled || dt_secs <= 0.0 {
+            self.still_secs = 0.0;
+            self.recentering = false;
+            return None;
+        }
+
+        let vel_alpha = 1.0 - (-dt_secs / 0.08).exp();
+        self.ang_vel_dps += (head_vel_dps - self.ang_vel_dps) * vel_alpha;
+
+        // Moving head actively -> immediately lock neutral so quick glances never drag the stage.
+        if self.ang_vel_dps >= 12.0 {
+            self.still_secs = 0.0;
+            self.recentering = false;
+            return None;
+        }
+
+        // Head is held steady (< 8°/s) -> accumulate dwell time.
+        if self.ang_vel_dps < 8.0 {
+            self.still_secs = (self.still_secs + dt_secs).min(60.0);
+        }
+
+        let abs_yaw = rel_yaw.abs();
+        let delay = params.delay_secs.clamp(0.5, 15.0);
+        let glide = params.glide_secs.clamp(0.5, 20.0);
+
+        // Hysteresis: begin glide once settled > 4° away, and finish smoothly down to < 0.5°
+        let engage_thresh = if self.recentering { 0.5 } else { 4.0 };
+        if abs_yaw > engage_thresh && self.still_secs >= delay {
+            self.recentering = true;
+            Some(glide)
+        } else if abs_yaw <= engage_thresh && self.still_secs >= 1.5 {
+            // Subtle MEMS gyro micro-drift trim near center (imperceptible)
+            self.recentering = false;
+            Some(30.0)
+        } else {
+            self.recentering = false;
+            None
+        }
+    }
+
     /// Feed a raw quaternion (preferred, gimbal-lock-free) or fallback raw Euler degrees.
     /// Returns (rel_yaw, rel_pitch, rel_roll, needs_pw_update).
     pub fn update_quat(
         &mut self,
         raw_quat: Quat,
         dt_secs: f32,
-        auto_recenter_secs: Option<f32>,
+        recenter: SmartRecenterParams,
         invert_yaw: bool,
         invert_pitch: bool,
     ) -> (f32, f32, f32, bool) {
         let mut q = raw_quat.normalize();
+        let mut head_vel_dps = 0.0f32;
         if let Some(prev) = self.prev_raw_quat {
             if q.dot(prev) < 0.0 {
                 q = q.negate();
+            }
+            if dt_secs > 0.0 {
+                let cos_half = q.dot(prev).abs().clamp(0.0, 1.0);
+                head_vel_dps = (2.0 * cos_half.acos().to_degrees()) / dt_secs;
             }
         }
         self.prev_raw_quat = Some(q);
@@ -300,20 +379,26 @@ impl HeadTrackerFilter {
                 self.initialized = true;
             }
             return (0.0, 0.0, 0.0, self.cal_count == 1);
-        } else if let Some(tau) = auto_recenter_secs {
-            if tau > 0.25 && dt_secs > 0.0 {
-                let alpha = 1.0 - (-dt_secs / tau).exp();
-                self.neutral_quat = self.neutral_quat.slerp(q, alpha);
-            }
         }
 
-        // Compute rotation in the gravity-aligned WORLD frame (q_raw * q_neutral^-1),
-        // NOT the tilted ear-canal local frame, so turning your head horizontally yields pure yaw
-        // regardless of how the earbuds sit in your ears.
+        // Compute current relative pose before deciding whether to glide neutral.
         let mut q_rel = q.mul(self.neutral_quat.conjugate()).normalize();
         if q_rel.w < 0.0 {
             q_rel = q_rel.negate();
         }
+        let (rel_yaw_raw, _, _) = airpods_quat_to_ypr_deg(q_rel);
+
+        if let Some(tau) =
+            self.compute_smart_recenter_tau(rel_yaw_raw, head_vel_dps, dt_secs, recenter)
+        {
+            let alpha = 1.0 - (-dt_secs / tau).exp();
+            self.neutral_quat = self.neutral_quat.slerp(q, alpha);
+            q_rel = q.mul(self.neutral_quat.conjugate()).normalize();
+            if q_rel.w < 0.0 {
+                q_rel = q_rel.negate();
+            }
+        }
+
         let (mut rel_yaw, mut rel_pitch, rel_roll) = airpods_quat_to_ypr_deg(q_rel);
         if invert_yaw {
             rel_yaw = -rel_yaw;
@@ -332,15 +417,24 @@ impl HeadTrackerFilter {
         raw_pitch: f32,
         raw_roll: f32,
         dt_secs: f32,
-        auto_recenter_secs: Option<f32>,
+        recenter: SmartRecenterParams,
     ) -> (f32, f32, f32, bool) {
+        let head_vel_dps = match (self.prev_raw_yaw, dt_secs > 0.0) {
+            (Some(prev), true) => wrap_deg(raw_yaw - prev).abs() / dt_secs,
+            _ => 0.0,
+        };
+        self.prev_raw_yaw = Some(raw_yaw);
+
         if !self.initialized {
             self.neutral_yaw = raw_yaw;
             self.neutral_pitch = raw_pitch;
             self.neutral_roll = raw_roll;
             self.initialized = true;
-        } else if let Some(tau) = auto_recenter_secs {
-            if tau > 0.25 && dt_secs > 0.0 {
+        } else {
+            let cur_rel_yaw = wrap_deg(raw_yaw - self.neutral_yaw);
+            if let Some(tau) =
+                self.compute_smart_recenter_tau(cur_rel_yaw, head_vel_dps, dt_secs, recenter)
+            {
                 let alpha = 1.0 - (-dt_secs / tau).exp();
                 self.neutral_yaw += wrap_deg(raw_yaw - self.neutral_yaw) * alpha;
                 self.neutral_pitch += wrap_deg(raw_pitch - self.neutral_pitch) * alpha;
@@ -425,20 +519,44 @@ mod tests {
     }
 
     #[test]
-    fn auto_recenter_drifts_back_to_zero() {
+    fn smart_recenter_ignores_brief_glance_then_glides_when_held() {
+        let params = SmartRecenterParams {
+            enabled: true,
+            delay_secs: 3.0,
+            glide_secs: 2.0,
+        };
         let mut f = HeadTrackerFilter::new();
-        f.update(0.0, 0.0, 0.0, 0.02, Some(2.0));
-        // Hold head at +40° for 10 seconds with 2s time constant
+        f.update(0.0, 0.0, 0.0, 0.02, params);
+
+        // Brief 1.5s glance to +40° (shorter than 3.0s dwell delay) -> neutral must stay locked!
         let mut y = 0.0;
-        for _ in 0..500 {
-            let (ny, _, _, _) = f.update(40.0, 0.0, 0.0, 0.02, Some(2.0));
+        for _ in 0..75 {
+            let (ny, _, _, _) = f.update(40.0, 0.0, 0.0, 0.02, params);
             y = ny;
         }
-        assert!(y.abs() < 1.0, "expected drift near 0, got {y}");
+        assert!((y - 40.0).abs() < 1.0, "brief glance should stay near 40°, got {y}");
+        assert!(!f.is_recentering(), "should not recenter during brief glance");
+
+        // Continue holding steady at +40° for another 10 seconds -> should glide back near 0°
+        let mut saw_recentering = false;
+        for _ in 0..500 {
+            let (ny, _, _, _) = f.update(40.0, 0.0, 0.0, 0.02, params);
+            y = ny;
+            if f.is_recentering() {
+                saw_recentering = true;
+            }
+        }
+        assert!(saw_recentering, "expected recentering flag during glide");
+        assert!(y.abs() < 2.5, "expected glide near 0°, got {y}");
     }
 
     #[test]
     fn tilted_earbud_world_yaw_produces_pure_yaw() {
+        let disabled = SmartRecenterParams {
+            enabled: false,
+            delay_secs: 3.0,
+            glide_secs: 4.0,
+        };
         // Earbud sitting tilted 40° in ear canal at neutral
         let q_neutral = Quat::new(0.85, 0.35, 0.15, -0.36).normalize();
         // Pure +30° horizontal turn around AirPods Z-up world vertical axis
@@ -448,13 +566,13 @@ mod tests {
 
         let mut f = HeadTrackerFilter::new();
         for _ in 0..HeadTrackerFilter::CALIBRATION_SAMPLES {
-            f.update_quat(q_neutral, 0.02, None, false, false);
+            f.update_quat(q_neutral, 0.02, disabled, false, false);
         }
         let mut yaw = 0.0;
         let mut pitch = 0.0;
         let mut roll = 0.0;
         for _ in 0..30 {
-            let (y, p, r, _) = f.update_quat(q_turned, 0.02, None, false, false);
+            let (y, p, r, _) = f.update_quat(q_turned, 0.02, disabled, false, false);
             yaw = y;
             pitch = p;
             roll = r;
