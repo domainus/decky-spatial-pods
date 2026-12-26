@@ -167,25 +167,30 @@ pub fn static_speakers_71() -> ([f32; 7], [f32; 7]) {
     (az, el)
 }
 
-/// Decompose an AirPods Y-up relative quaternion into head-centered (yaw, pitch, roll) degrees:
-/// +yaw = turning head LEFT (anchors front speakers to the RIGHT)
-/// +pitch = tilting head UP (anchors front speakers DOWN)
-/// +roll = tilting right ear DOWN
+/// Decompose an AirPods Z-up world-frame relative quaternion into (yaw, pitch, roll) degrees.
+/// Verified against live AirPods Pro 3 DEVMOTION6 telemetry (`q * g_body * q^-1 = (0, 0, -1)`):
+/// +Z is gravity-up in the world frame, so Z-axis rotation is exact horizontal head yaw:
+///   +yaw   = turning head LEFT  (anchors front speakers to the RIGHT)
+///   +pitch = tilting head UP    (anchors front speakers DOWN)
+///   +roll  = tilting right ear DOWN
 pub fn airpods_quat_to_ypr_deg(q: Quat) -> (f32, f32, f32) {
+    let qw = q.w as f64;
     let qx = q.x as f64;
     let qy = q.y as f64;
     let qz = q.z as f64;
-    let qw = q.w as f64;
 
-    let r02 = 2.0 * (qx * qz + qy * qw);
-    let r22 = 1.0 - 2.0 * (qx * qx + qy * qy);
-    let r12 = 2.0 * (qy * qz - qx * qw);
-    let r10 = 2.0 * (qx * qy + qz * qw);
-    let r11 = 1.0 - 2.0 * (qx * qx + qz * qz);
+    // Standard aerospace Z-Y-X (Tait-Bryan) decomposition in Z-up world frame
+    let siny_cosp = 2.0 * (qw * qz + qx * qy);
+    let cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz);
+    let yaw = siny_cosp.atan2(cosy_cosp).to_degrees() as f32;
 
-    let yaw = r02.atan2(r22).to_degrees() as f32;
-    let roll = (-r12).clamp(-1.0, 1.0).asin().to_degrees() as f32;
-    let pitch = r10.atan2(r11).to_degrees() as f32;
+    let sinp = (2.0 * (qw * qy - qz * qx)).clamp(-1.0, 1.0);
+    let pitch = (-sinp.asin()).to_degrees() as f32;
+
+    let sinr_cosp = 2.0 * (qw * qx + qy * qz);
+    let cosr_cosp = 1.0 - 2.0 * (qx * qx + qy * qy);
+    let roll = sinr_cosp.atan2(cosr_cosp).to_degrees() as f32;
+
     (yaw, pitch, roll)
 }
 
@@ -330,18 +335,17 @@ impl HeadTrackerFilter {
         let rel_pitch = rel_pitch.clamp(-85.0, 85.0);
         let rel_roll = rel_roll.clamp(-60.0, 60.0);
 
-        // Low-latency exponential smoothing (~5ms time constant) for snappy head tracking
+        // Smooth (~10ms time constant) with 0.5° deadband for clean PipeWire convolver crossfades
         let smooth_alpha = if dt_secs > 0.0 {
-            1.0 - (-dt_secs / 0.005).exp()
+            1.0 - (-dt_secs / 0.010).exp()
         } else {
-            0.7
+            0.55
         };
         self.smooth_yaw += wrap_deg(rel_yaw - self.smooth_yaw) * smooth_alpha;
         self.smooth_pitch += (rel_pitch - self.smooth_pitch) * smooth_alpha;
         self.smooth_roll += (rel_roll - self.smooth_roll) * smooth_alpha;
 
-        // Tight 0.25° deadband keeps updates fluid without redundant PipeWire reloads
-        const DEADBAND_DEG: f32 = 0.25;
+        const DEADBAND_DEG: f32 = 0.5;
         let delta = wrap_deg(self.smooth_yaw - self.last_sent_yaw)
             .abs()
             .max((self.smooth_pitch - self.last_sent_pitch).abs())
@@ -413,21 +417,24 @@ mod tests {
     fn tilted_earbud_world_yaw_produces_pure_yaw() {
         // Earbud sitting tilted 40° in ear canal at neutral
         let q_neutral = Quat::new(0.85, 0.35, 0.15, -0.36).normalize();
-        // Pure +30° horizontal turn around AirPods world +Y up axis
+        // Pure +30° horizontal turn around AirPods Z-up world vertical axis
         let half = 30.0f32.to_radians() * 0.5;
-        let q_world_turn = Quat::new(half.cos(), 0.0, half.sin(), 0.0);
+        let q_world_turn = Quat::new(half.cos(), 0.0, 0.0, half.sin());
         let q_turned = q_world_turn.mul(q_neutral).normalize();
 
         let mut f = HeadTrackerFilter::new();
         f.update_quat(q_neutral, 0.02, None, false, false);
         let mut yaw = 0.0;
         let mut pitch = 0.0;
-        for _ in 0..20 {
-            let (y, p, _, _) = f.update_quat(q_turned, 0.02, None, false, false);
+        let mut roll = 0.0;
+        for _ in 0..30 {
+            let (y, p, r, _) = f.update_quat(q_turned, 0.02, None, false, false);
             yaw = y;
             pitch = p;
+            roll = r;
         }
-        assert!((yaw - 30.0).abs() < 0.5, "expected ~30° pure yaw, got yaw={yaw} pitch={pitch}");
+        assert!((yaw - 30.0).abs() < 0.5, "expected ~30° pure yaw, got yaw={yaw} pitch={pitch} roll={roll}");
         assert!(pitch.abs() < 0.5, "expected ~0° pitch, got pitch={pitch}");
+        assert!(roll.abs() < 0.5, "expected ~0° roll, got roll={roll}");
     }
 }

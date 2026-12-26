@@ -18,6 +18,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "tracking_gain": 1.0,
     "speaker_radius": 2.5,
     "room_ambience": 0.10,
+    "horizon_lock": True,
     "invert_yaw": False,
     "invert_pitch": False,
     "imu_source": "auto",
@@ -213,14 +214,21 @@ class Plugin:
     async def _main(self) -> None:
         self._load_settings()
         if self._start_daemon():
-            for _ in range(25):
-                if self._socket_path.exists():
-                    break
-                await asyncio.sleep(0.1)
-            try:
-                self._send_ipc({"cmd": "set_config", "config": self._effective_config()})
-            except Exception as exc:
-                decky.logger.warning(f"Initial config sync failed: {exc}")
+            synced = False
+            for _ in range(30):
+                try:
+                    resp = self._send_ipc(
+                        {"cmd": "set_config", "config": self._effective_config()},
+                        timeout=1.0,
+                    )
+                    if resp.get("ok"):
+                        synced = True
+                        break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.15)
+            if not synced:
+                decky.logger.warning("Initial config sync timed out waiting for daemon socket")
 
     async def _unload(self) -> None:
         self._stop_daemon()
@@ -279,11 +287,15 @@ class Plugin:
             return {"ok": False, "error": str(exc)}
 
     async def set_active_app(self, app_id: Optional[str]) -> Dict[str, Any]:
-        self._active_app_id = str(app_id) if app_id else None
+        new_id = str(app_id) if app_id else None
+        changed = new_id != self._active_app_id
+        self._active_app_id = new_id
         try:
-            return self._send_ipc(
-                {"cmd": "set_config", "config": self._effective_config()}
-            )
+            if changed and self._state.get("use_per_game"):
+                return self._send_ipc(
+                    {"cmd": "set_config", "config": self._effective_config()}
+                )
+            return self._send_ipc({"cmd": "get_status"})
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

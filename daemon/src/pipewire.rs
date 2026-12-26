@@ -22,6 +22,11 @@ extern "C" {
         el: *const c_float,
         radius: c_float,
     ) -> c_int;
+    fn sp_pw_update_ambience(
+        bridge: *mut SpPwBridge,
+        er_same: c_float,
+        er_cross: c_float,
+    ) -> c_int;
 }
 
 pub const VIRTUAL_SINK_NAME: &str = "spatialpods_virtual_71";
@@ -56,6 +61,15 @@ impl PwParamClient {
     pub fn update_speakers(&self, az: &[f32; 7], el: &[f32; 7], radius: f32) -> Result<(), i32> {
         let rc = unsafe { sp_pw_update_speakers(self.ptr, az.as_ptr(), el.as_ptr(), radius) };
         // PipeWire SPA returns >= 0 on success (including SPA_RESULT_ASYNC_SEQ bit 0x40000000).
+        if rc >= 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+
+    pub fn update_ambience(&self, er_same: f32, er_cross: f32) -> Result<(), i32> {
+        let rc = unsafe { sp_pw_update_ambience(self.ptr, er_same, er_cross) };
         if rc >= 0 {
             Ok(())
         } else {
@@ -128,12 +142,16 @@ impl PipeWireEngine {
     ) -> Result<u32, String> {
         let desired_target = target_sink.map(|s| s.to_string());
         let ambience_pct = (room_ambience.clamp(0.0, 1.0) * 100.0).round() as i32;
-        let same_config = self.is_active()
+        let same_graph = self.is_active()
             && self.active_sofa.as_deref() == Some(sofa_path)
-            && self.active_target_sink == desired_target
-            && self.active_ambience_pct == ambience_pct;
+            && self.active_target_sink == desired_target;
 
-        if same_config {
+        if same_graph {
+            if self.active_ambience_pct != ambience_pct {
+                let amb = room_ambience.clamp(0.0, 1.0);
+                let _ = self.update_ambience(0.06 * amb, 0.16 * amb);
+                self.active_ambience_pct = ambience_pct;
+            }
             return Ok(self.node_id());
         }
 
@@ -226,6 +244,18 @@ impl PipeWireEngine {
         bridge
             .update_speakers(az, el, radius)
             .map_err(|rc| format!("pw_node_set_param failed: {rc}"))
+    }
+
+    pub fn update_ambience(&mut self, er_same: f32, er_cross: f32) -> Result<(), String> {
+        let Some(bridge) = self.bridge.as_ref() else {
+            return Err("PipeWire bridge not connected".to_string());
+        };
+        if bridge.node_id() == 0 {
+            return Err("SpatialPods virtual sink node not registered".to_string());
+        }
+        bridge
+            .update_ambience(er_same, er_cross)
+            .map_err(|rc| format!("pw_node_set_param ambience failed: {rc}"))
     }
 
     pub fn stop(&mut self) {

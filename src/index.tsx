@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ButtonItem,
   DropdownItem,
@@ -24,6 +24,7 @@ interface DaemonConfig {
   tracking_gain: number;
   speaker_radius: number;
   room_ambience: number;
+  horizon_lock: boolean;
   invert_yaw: boolean;
   invert_pitch: boolean;
   imu_source: ImuSourceMode;
@@ -122,6 +123,7 @@ function getRunningAppId(): string | null {
 function Content() {
   const [resp, setResp] = useState<StatusResponse | null>(null);
   const [busy, setBusy] = useState(false);
+  const debounceRef = useRef<number | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -139,7 +141,12 @@ function Content() {
     const timer = window.setInterval(() => {
       void refresh();
     }, 1000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      if (debounceRef.current !== null) {
+        window.clearTimeout(debounceRef.current);
+      }
+    };
   }, [refresh]);
 
   const updateConfig = useCallback(async (patch: Partial<DaemonConfig>) => {
@@ -150,6 +157,27 @@ function Content() {
     } finally {
       setBusy(false);
     }
+  }, []);
+
+  const updateSliderConfig = useCallback((patch: Partial<DaemonConfig>) => {
+    setResp((prev) =>
+      prev?.status
+        ? {
+            ...prev,
+            status: {
+              ...prev.status,
+              config: { ...prev.status.config, ...patch },
+            },
+          }
+        : prev
+    );
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+    }
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null;
+      void setConfigRpc(patch).then((next) => setResp(next));
+    }, 120);
   }, []);
 
   const st = resp?.status;
@@ -224,14 +252,14 @@ function Content() {
           <PanelSectionRow>
             <SliderField
               label="Room Ambience"
-              description="Virtual room reflections for out-of-head externalization"
-              value={Math.round((cfg.room_ambience ?? 0.35) * 100)}
+              description="Live early room reflections (no audio dropout)"
+              value={Math.round((cfg.room_ambience ?? 0.1) * 100)}
               min={0}
               max={100}
               step={5}
               showValue
               valueSuffix="%"
-              onChange={(val) => void updateConfig({ room_ambience: val / 100 })}
+              onChange={(val) => updateSliderConfig({ room_ambience: val / 100 })}
             />
           </PanelSectionRow>
         )}
@@ -309,7 +337,7 @@ function Content() {
                 max={20}
                 step={1}
                 showValue
-                onChange={(val) => void updateConfig({ auto_recenter_secs: val })}
+                onChange={(val) => updateSliderConfig({ auto_recenter_secs: val })}
               />
             </PanelSectionRow>
           )}
@@ -322,7 +350,16 @@ function Content() {
               max={1.5}
               step={0.1}
               showValue
-              onChange={(val) => void updateConfig({ tracking_gain: val })}
+              onChange={(val) => updateSliderConfig({ tracking_gain: val })}
+            />
+          </PanelSectionRow>
+
+          <PanelSectionRow>
+            <ToggleField
+              label="Horizon Lock (Yaw Only)"
+              description="Keep the 7.1 stage level; turn off for full 3-DOF pitch/roll"
+              checked={cfg.horizon_lock ?? true}
+              onChange={(checked) => void updateConfig({ horizon_lock: checked })}
             />
           </PanelSectionRow>
 

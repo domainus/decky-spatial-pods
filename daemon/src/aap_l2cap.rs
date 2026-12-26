@@ -411,10 +411,10 @@ mod tests {
         let mut payload = vec![0u8; 58];
         payload[0] = 1;
         payload[9] = 3;
-        // o1=0, o2=8192 (~0.25), o3=0 => non-zero valid quaternion
+        // o1=0, o2=0, o3=8192 (~0.25 on Z-up yaw axis) => non-zero valid quaternion
         payload[20..22].copy_from_slice(&0i16.to_le_bytes());
-        payload[22..24].copy_from_slice(&8192i16.to_le_bytes());
-        payload[24..26].copy_from_slice(&0i16.to_le_bytes());
+        payload[22..24].copy_from_slice(&0i16.to_le_bytes());
+        payload[24..26].copy_from_slice(&8192i16.to_le_bytes());
 
         // Inner protobuf: field 1 varint = 16 (0x08 0x10), field 3 bytes len=58 (0x1A 0x3A ...)
         let mut inner = vec![0x08, 16, 0x1A, 58];

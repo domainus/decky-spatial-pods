@@ -16,13 +16,23 @@ int sp_pw_is_connected(SpPwBridge* bridge);
 
 /*
  * Updates all 7 spatializer nodes (FL, FR, FC, RL, RR, SL, SR) in one
- * SPA_PARAM_Props call. Returns 0 on success, negative errno on failure.
+ * SPA_PARAM_Props call. Pass radius <= 0 to skip updating Radius.
+ * Returns >= 0 on success, negative errno on failure.
  */
 int sp_pw_update_speakers(
     SpPwBridge* bridge,
     const float az[7],
     const float el[7],
     float radius
+);
+
+/*
+ * Updates virtual room early reflection wet gains live without restarting the filter-chain.
+ */
+int sp_pw_update_ambience(
+    SpPwBridge* bridge,
+    float er_same,
+    float er_cross
 );
 
 #ifdef __cplusplus

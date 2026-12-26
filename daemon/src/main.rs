@@ -59,6 +59,7 @@ struct RuntimeState {
     magicpods_rx: watch::Receiver<MagicPodsSnapshot>,
     imu_tx: mpsc::Sender<ImuSample>,
     last_imu_sample: Option<Instant>,
+    last_pw_update: Instant,
     sample_counter: u32,
     sample_window_start: Instant,
 }
@@ -284,13 +285,19 @@ impl RuntimeState {
         };
 
         self.pose.yaw_deg = yaw;
-        self.pose.pitch_deg = pitch;
-        self.pose.roll_deg = roll;
+        self.pose.pitch_deg = if self.config.horizon_lock { 0.0 } else { pitch };
+        self.pose.roll_deg = if self.config.horizon_lock { 0.0 } else { roll };
         self.pose.calibrated = self.tracker.is_calibrated();
 
-        if changed && self.pw.is_active() {
-            let (az, el) = rotated_speakers_71(yaw, pitch, roll, self.config.tracking_gain);
-            let _ = self.pw.update_speakers(&az, &el, self.config.speaker_radius);
+        // Cap PipeWire convolver reloads to ~25 Hz (40ms) and skip unchanged Radius
+        // so crossfades stay silky smooth without queuing DSP work.
+        let update_interval_ok = now.duration_since(self.last_pw_update) >= Duration::from_millis(40);
+        if changed && update_interval_ok && self.pw.is_active() {
+            let eff_pitch = if self.config.horizon_lock { 0.0 } else { pitch };
+            let eff_roll = if self.config.horizon_lock { 0.0 } else { roll };
+            let (az, el) = rotated_speakers_71(yaw, eff_pitch, eff_roll, self.config.tracking_gain);
+            let _ = self.pw.update_speakers(&az, &el, 0.0);
+            self.last_pw_update = now;
         }
     }
 }
@@ -378,6 +385,7 @@ async fn main() {
         magicpods_rx: mp_state_rx.clone(),
         imu_tx,
         last_imu_sample: None,
+        last_pw_update: Instant::now() - Duration::from_secs(1),
         sample_counter: 0,
         sample_window_start: Instant::now(),
     }));
