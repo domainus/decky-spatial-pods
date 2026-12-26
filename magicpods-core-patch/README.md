@@ -34,10 +34,12 @@ When `MagicPodsDecky` is installed, `MagicPodsCore` holds that L2CAP `0x1001` so
 
 ## Building
 
+Patched `MagicPodsCore` (both `head-tracking` and `auto-switch` / Apple TiPi Smart Routing) is maintained directly in the fork [`domainus/MagicPodsCore`](https://github.com/domainus/MagicPodsCore/tree/feat/auto-switch) on branch `feat/auto-switch` (stacked on `feat/airpods-head-tracking`), with GitHub Actions CI building portable `$ORIGIN/lib` binaries.
+
 ```bash
 ./magicpods-core-patch/build-patched-core.sh
 ```
 
-This builds a portable SteamOS binary at `out/magicpodscore/magicpodscore` using `MagicPodsCore`'s own Ubuntu 22.04 `Dockerfile`.
+This builds a portable SteamOS/Linux binary at `out/magicpodscore/magicpodscore` from `domainus/MagicPodsCore` (`feat/auto-switch`) using its Ubuntu 22.04 `Dockerfile` (override with `MAGICPODS_CORE_REPO` / `MAGICPODS_CORE_REF` if needed). The standalone stacked `.patch` files (`head-tracking.patch` and `auto-switch.patch`) are also kept here as reference snapshots.
 
 Because `MagicPodsDecky` (`extcore.py`) automatically attaches to any running `magicpodscore` process, you can either run it externally or swap it into `~/homebrew/plugins/MagicPodsDecky/bin/magicpodscore` (keeping a backup of the original).

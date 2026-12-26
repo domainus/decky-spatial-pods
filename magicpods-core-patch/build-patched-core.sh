@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PATCH_FILE="$ROOT_DIR/magicpods-core-patch/head-tracking.patch"
-AUTO_SWITCH_PATCH="$ROOT_DIR/magicpods-core-patch/auto-switch.patch"
+FORK_REPO="${MAGICPODS_CORE_REPO:-https://github.com/domainus/MagicPodsCore.git}"
+FORK_REF="${MAGICPODS_CORE_REF:-feat/auto-switch}"
 OUT_DIR="$ROOT_DIR/out/magicpodscore"
 WORK_DIR="$(mktemp -d /tmp/magicpodscore-build-XXXX)"
 
@@ -25,22 +25,10 @@ else
   exit 1
 fi
 
-echo "==> Cloning steam3d/MagicPodsCore"
-git clone --depth 1 https://github.com/steam3d/MagicPodsCore.git "$WORK_DIR/MagicPodsCore"
+echo "==> Cloning $FORK_REPO ($FORK_REF)"
+git clone --depth 1 --branch "$FORK_REF" "$FORK_REPO" "$WORK_DIR/MagicPodsCore"
 
-echo "==> Applying head-tracking.patch"
-git -C "$WORK_DIR/MagicPodsCore" apply "$PATCH_FILE"
-
-if [ -f "$AUTO_SWITCH_PATCH" ]; then
-  echo "==> Applying auto-switch.patch"
-  git -C "$WORK_DIR/MagicPodsCore" apply "$AUTO_SWITCH_PATCH"
-fi
-
-# Enable parallel C++ compilation and bake $ORIGIN/lib RUNPATH inside the container build
-sed -i 's/RUN cmake -DCMAKE_BUILD_TYPE=Release \.\.\//RUN cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_BUILD_RPATH="\\$ORIGIN\/lib" -DCMAKE_INSTALL_RPATH="\\$ORIGIN\/lib" -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\\$ORIGIN\/lib" ..\//' "$WORK_DIR/MagicPodsCore/Dockerfile"
-sed -i 's/RUN cmake --build \.\//RUN cmake --build .\/ -j$(nproc)/' "$WORK_DIR/MagicPodsCore/Dockerfile"
-
-echo "==> Building SteamOS-compatible magicpodscore via $CONTAINER_TOOL"
+echo "==> Building SteamOS/Linux portable magicpodscore via $CONTAINER_TOOL"
 mkdir -p "$OUT_DIR"
 if [ "$CONTAINER_TOOL" = "docker" ]; then
   DOCKER_BUILDKIT=1 docker build --output type=local,dest="$OUT_DIR" "$WORK_DIR/MagicPodsCore"
@@ -59,5 +47,5 @@ if command -v patchelf >/dev/null 2>&1; then
   patchelf --set-rpath '$ORIGIN/lib' "$OUT_DIR/magicpodscore"
 fi
 
-echo "==> Built patched magicpodscore at $OUT_DIR/magicpodscore"
+echo "==> Built magicpodscore at $OUT_DIR/magicpodscore"
 ls -lh "$OUT_DIR/magicpodscore"
