@@ -251,6 +251,8 @@ pub struct HeadTrackerFilter {
     prev_raw_yaw: Option<f32>,
     ang_vel_dps: f32,
     still_secs: f32,
+    center_still_secs: f32,
+    cal_wait_secs: f32,
     recentering: bool,
     recenter_elapsed: f32,
     settle_anchor_yaw: f32,
@@ -289,6 +291,8 @@ impl HeadTrackerFilter {
             prev_raw_yaw: None,
             ang_vel_dps: 0.0,
             still_secs: 0.0,
+            center_still_secs: 0.0,
+            cal_wait_secs: 0.0,
             recentering: false,
             recenter_elapsed: 0.0,
             settle_anchor_yaw: 0.0,
@@ -312,6 +316,8 @@ impl HeadTrackerFilter {
         self.prev_raw_yaw = None;
         self.ang_vel_dps = 0.0;
         self.still_secs = 0.0;
+        self.center_still_secs = 0.0;
+        self.cal_wait_secs = 0.0;
         self.recentering = false;
         self.recenter_elapsed = 0.0;
         self.settle_anchor_yaw = 0.0;
@@ -359,6 +365,7 @@ impl HeadTrackerFilter {
     ) -> Option<f32> {
         if !params.enabled || dt_secs <= 0.0 {
             self.still_secs = 0.0;
+            self.center_still_secs = 0.0;
             self.recentering = false;
             self.recenter_elapsed = 0.0;
             self.settle_anchor_valid = false;
@@ -376,6 +383,30 @@ impl HeadTrackerFilter {
 
         let vel_alpha = 1.0 - (-dt_secs / 0.08).exp();
         self.ang_vel_dps += (head_vel_dps - self.ang_vel_dps) * vel_alpha;
+
+        // Hysteresis: begin glide once settled > 4° away, and finish smoothly down to < 0.5°
+        let engage_thresh = if self.recentering { 0.5 } else { 4.0 };
+
+        // Near center: NEVER accumulate off-center dwell time (`still_secs`).
+        // Keeping center_still_secs separate ensures sitting still at 0° for 10s never causes
+        // a small 5° head turn to trigger recentering with 0ms delay!
+        if abs_offset <= engage_thresh {
+            self.still_secs = 0.0;
+            self.recentering = false;
+            self.recenter_elapsed = 0.0;
+            self.settle_anchor_valid = false;
+            if self.ang_vel_dps < 8.0 {
+                self.center_still_secs = (self.center_still_secs + dt_secs).min(60.0);
+                if self.center_still_secs >= 1.5 {
+                    // Subtle MEMS gyro micro-drift trim near center (imperceptible)
+                    return Some(1.0 - (-dt_secs / 30.0).exp());
+                }
+            } else {
+                self.center_still_secs = 0.0;
+            }
+            return None;
+        }
+        self.center_still_secs = 0.0;
 
         // Return-to-center snap-cancel: if mid-glide and user actively turns back toward center,
         // stop dragging neutral immediately so the original screen stays anchored.
@@ -399,7 +430,7 @@ impl HeadTrackerFilter {
         };
 
         if !in_cluster {
-            // Left the heading cluster -> reset anchor & dwell timer.
+            // Entered a new off-center heading -> seed anchor & start dwell timer from 0.
             self.settle_anchor_yaw = rel_yaw;
             self.settle_anchor_pitch = eff_pitch;
             self.settle_anchor_valid = true;
@@ -451,9 +482,7 @@ impl HeadTrackerFilter {
             base_delay
         };
 
-        // Hysteresis: begin glide once settled > 4° away, and finish smoothly down to < 0.5°
-        let engage_thresh = if self.recentering { 0.5 } else { 4.0 };
-        if abs_offset > engage_thresh && self.still_secs >= eff_delay {
+        if self.still_secs >= eff_delay {
             self.recentering = true;
             self.recenter_elapsed = (self.recenter_elapsed + dt_secs).min(10.0);
             // Smoothstep ease-in over 0.8s so the stage starts moving imperceptibly.
@@ -468,11 +497,6 @@ impl HeadTrackerFilter {
                 1.0
             };
             Some(base_alpha.min(cap_alpha))
-        } else if abs_offset <= engage_thresh && self.still_secs >= 1.5 && self.ang_vel_dps < 8.0 {
-            // Subtle MEMS gyro micro-drift trim near center (imperceptible)
-            self.recentering = false;
-            self.recenter_elapsed = 0.0;
-            Some(1.0 - (-dt_secs / 30.0).exp())
         } else {
             self.recentering = false;
             self.recenter_elapsed = 0.0;
@@ -504,6 +528,12 @@ impl HeadTrackerFilter {
         self.prev_raw_quat = Some(q);
 
         if !self.initialized {
+            // Wait up to 0.5s for head motion to settle during manual recenter calibration so
+            // pressing Recenter mid-turn doesn't bake an off-center bias into neutral_quat.
+            self.cal_wait_secs += dt_secs.max(0.0);
+            if head_vel_dps > 18.0 && self.cal_wait_secs < 0.5 {
+                return (0.0, 0.0, 0.0, false);
+            }
             self.cal_accum[0] += q.w;
             self.cal_accum[1] += q.x;
             self.cal_accum[2] += q.y;
@@ -746,6 +776,29 @@ mod tests {
             p = np;
         }
         assert!(p.abs() < 2.5, "reclining pitch should recenter when horizon_lock=false, got {p}");
+    }
+
+    #[test]
+    fn smart_recenter_does_not_fire_immediately_after_sitting_at_center() {
+        let params = SmartRecenterParams {
+            enabled: true,
+            delay_secs: 3.0,
+            glide_secs: 2.0,
+            horizon_lock: true,
+        };
+        let mut f = HeadTrackerFilter::new();
+        // Sit dead-still at 0° for 8 seconds
+        for _ in 0..400 {
+            f.update(0.0, 0.0, 0.0, 0.02, params);
+        }
+        // Now glance 6° off center for 0.5s -> MUST NOT trigger recentering immediately!
+        for _ in 0..25 {
+            f.update(6.0, 0.0, 0.0, 0.02, params);
+            assert!(
+                !f.is_recentering(),
+                "small turn from center must wait full dwell delay before recentering"
+            );
+        }
     }
 
     #[test]

@@ -400,26 +400,26 @@ fn calibration_for_sofa(sofa_path: &Path) -> ProfileCalibration {
         .unwrap_or("")
         .to_ascii_lowercase();
     match stem.as_str() {
-        // TH Köln Neumann KU100 dummy head (128-tap, flat 100Hz-4kHz @ +4.8 dB, right capsule +0.9 dB hotter).
+        // TH Köln Neumann KU100 dummy head (128-tap, flat 100Hz-4kHz @ +4.8 dB, right capsule +0.81 dB hotter).
         "ku100_thk" => ProfileCalibration {
             sofa_gain: 0.56,
-            right_trim: 0.90,
+            right_trim: 0.91,
             low_shelf_db: 0.5,
             mid_cut_db: 0.0,
             high_cut_db: 0.0,
         },
-        // SADIE II H20 is diffuse-field flat (±0.4 dB) but stored ~+19 dB loud with +0.7 dB L>R ear asymmetry.
+        // SADIE II H20 is diffuse-field flat (±0.4 dB) but stored ~+19 dB loud with +1.06 dB L>R stereo asymmetry.
         "sadie_h20" => ProfileCalibration {
             sofa_gain: 0.115,
-            right_trim: 1.09,
+            right_trim: 1.135,
             low_shelf_db: 1.0,
             mid_cut_db: 0.0,
             high_cut_db: 0.0,
         },
-        // IRCAM LISTEN 1002 is ~+5.5 dB loud with -2.5 dB bass rolloff and +0.5 dB L>R front asymmetry.
+        // IRCAM LISTEN 1002 is ~+5.5 dB loud with -2.5 dB bass rolloff and +0.90 dB L>R stereo asymmetry.
         "ircam_listen_1002" => ProfileCalibration {
             sofa_gain: 0.52,
-            right_trim: 1.06,
+            right_trim: 1.11,
             low_shelf_db: 2.5,
             mid_cut_db: -0.5,
             high_cut_db: 0.0,

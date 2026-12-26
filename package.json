@@ -1,6 +1,6 @@
 {
   "name": "decky-spatial-pods",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Static and head-tracked 7.1 spatial audio Decky plugin for AirPods & MagicPods on SteamOS",
   "type": "module",
   "scripts": {

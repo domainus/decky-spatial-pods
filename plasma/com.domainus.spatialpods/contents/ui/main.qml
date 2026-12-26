@@ -894,7 +894,7 @@ PlasmoidItem {
                         Layout.fillWidth: true
                         font.pointSize: Kirigami.Theme.smallFont.pointSize
                         opacity: 0.65
-                        text: "v" + ((root.resp && root.resp.plugin_version) ? root.resp.plugin_version : "0.1.4")
+                        text: "v" + ((root.resp && root.resp.plugin_version) ? root.resp.plugin_version : "0.1.5")
                     }
                     PlasmaComponents3.Button {
                         enabled: !root.checkingUpdate && !root.updating
