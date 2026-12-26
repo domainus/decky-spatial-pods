@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  frontend:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --no-frozen-lockfile
+      - run: pnpm run typecheck
+      - run: pnpm run build
+
+  daemon:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PipeWire dev headers
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run daemon tests and release build
+        working-directory: daemon
+        run: |
+          cargo test
+          cargo build --release
+
+  python-and-patch:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check Decky backend
+        run: python3 -m py_compile main.py
+      - name: Verify MagicPodsCore head-tracking patch applies cleanly
+        run: |
+          git clone --depth 1 https://github.com/steam3d/MagicPodsCore.git /tmp/MagicPodsCore
+          git -C /tmp/MagicPodsCore apply --check "$GITHUB_WORKSPACE/magicpods-core-patch/head-tracking.patch"

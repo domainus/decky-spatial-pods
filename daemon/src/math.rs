@@ -1,0 +1,325 @@
+use crate::config::BASE_SPEAKERS_71;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quat {
+    pub w: f32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Default for Quat {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Quat {
+    pub const IDENTITY: Self = Self {
+        w: 1.0,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    pub fn new(w: f32, x: f32, y: f32, z: f32) -> Self {
+        Self { w, x, y, z }
+    }
+
+    pub fn dot(self, other: Self) -> f32 {
+        self.w * other.w + self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    pub fn normalize(self) -> Self {
+        let len = self.dot(self).sqrt();
+        if len <= 1e-7 {
+            Self::IDENTITY
+        } else {
+            Self::new(self.w / len, self.x / len, self.y / len, self.z / len)
+        }
+    }
+
+    pub fn conjugate(self) -> Self {
+        Self::new(self.w, -self.x, -self.y, -self.z)
+    }
+
+    #[allow(dead_code)]
+    pub fn negate(self) -> Self {
+        Self::new(-self.w, -self.x, -self.y, -self.z)
+    }
+
+    pub fn mul(self, rhs: Self) -> Self {
+        Self::new(
+            self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
+            self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
+            self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x,
+            self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn slerp(self, mut target: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mut cos_theta = self.dot(target);
+        if cos_theta < 0.0 {
+            target = target.negate();
+            cos_theta = -cos_theta;
+        }
+        if cos_theta > 0.9995 {
+            return Self::new(
+                self.w + t * (target.w - self.w),
+                self.x + t * (target.x - self.x),
+                self.y + t * (target.y - self.y),
+                self.z + t * (target.z - self.z),
+            )
+            .normalize();
+        }
+        let theta = cos_theta.clamp(-1.0, 1.0).acos();
+        let sin_theta = theta.sin();
+        let s0 = ((1.0 - t) * theta).sin() / sin_theta;
+        let s1 = (t * theta).sin() / sin_theta;
+        Self::new(
+            s0 * self.w + s1 * target.w,
+            s0 * self.x + s1 * target.x,
+            s0 * self.y + s1 * target.y,
+            s0 * self.z + s1 * target.z,
+        )
+        .normalize()
+    }
+
+    /// Build head orientation quaternion in right-handed listener frame:
+    /// +X = forward, +Y = left, +Z = up.
+    /// yaw_deg > 0 turns head LEFT (CCW around +Z).
+    /// pitch_deg > 0 tilts nose UP (negative rotation around +Y).
+    /// roll_deg > 0 tilts right ear DOWN (positive rotation around +X).
+    pub fn from_ypr_deg(yaw_deg: f32, pitch_deg: f32, roll_deg: f32) -> Self {
+        let hz = (yaw_deg.to_radians()) * 0.5;
+        let hy = (-pitch_deg.to_radians()) * 0.5;
+        let hx = (roll_deg.to_radians()) * 0.5;
+
+        let qz = Self::new(hz.cos(), 0.0, 0.0, hz.sin());
+        let qy = Self::new(hy.cos(), 0.0, hy.sin(), 0.0);
+        let qx = Self::new(hx.cos(), hx.sin(), 0.0, 0.0);
+
+        qz.mul(qy).mul(qx).normalize()
+    }
+
+    pub fn rotate_vec3(self, v: [f32; 3]) -> [f32; 3] {
+        let qv = Self::new(0.0, v[0], v[1], v[2]);
+        let r = self.mul(qv).mul(self.conjugate());
+        [r.x, r.y, r.z]
+    }
+}
+
+/// Convert SOFA spherical (azimuth deg [0,360), elevation deg [-90,90]) to unit Cartesian
+/// (+X forward, +Y left, +Z up).
+pub fn sofa_to_cartesian(az_deg: f32, el_deg: f32) -> [f32; 3] {
+    let az = az_deg.to_radians();
+    let el = el_deg.to_radians();
+    let cos_el = el.cos();
+    [cos_el * az.cos(), cos_el * az.sin(), el.sin()]
+}
+
+/// Convert Cartesian (+X forward, +Y left, +Z up) back to SOFA spherical (az [0,360), el [-90,90]).
+pub fn cartesian_to_sofa(v: [f32; 3]) -> (f32, f32) {
+    let horiz = (v[0] * v[0] + v[1] * v[1]).sqrt();
+    let mut az = v[1].atan2(v[0]).to_degrees();
+    if az < 0.0 {
+        az += 360.0;
+    }
+    if az >= 360.0 {
+        az -= 360.0;
+    }
+    let el = v[2].atan2(horiz).to_degrees().clamp(-90.0, 90.0);
+    (az, el)
+}
+
+/// Compute 7.1 speaker coordinates in head-centered SOFA frame given head yaw/pitch/roll (degrees).
+pub fn rotated_speakers_71(
+    yaw_deg: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
+    gain: f32,
+) -> ([f32; 7], [f32; 7]) {
+    let g = gain.clamp(0.0, 2.0);
+    let q_head = Quat::from_ypr_deg(yaw_deg * g, pitch_deg * g, roll_deg * g);
+    let q_inv = q_head.conjugate();
+
+    let mut az = [0.0f32; 7];
+    let mut el = [0.0f32; 7];
+    for (i, &(base_az, base_el)) in BASE_SPEAKERS_71.iter().enumerate() {
+        let v_world = sofa_to_cartesian(base_az, base_el);
+        let v_head = q_inv.rotate_vec3(v_world);
+        let (a, e) = cartesian_to_sofa(v_head);
+        az[i] = a;
+        el[i] = e;
+    }
+    (az, el)
+}
+
+pub fn static_speakers_71() -> ([f32; 7], [f32; 7]) {
+    let mut az = [0.0f32; 7];
+    let mut el = [0.0f32; 7];
+    for (i, &(a, e)) in BASE_SPEAKERS_71.iter().enumerate() {
+        az[i] = a;
+        el[i] = e;
+    }
+    (az, el)
+}
+
+#[derive(Debug, Clone)]
+pub struct HeadTrackerFilter {
+    neutral_yaw: f32,
+    neutral_pitch: f32,
+    neutral_roll: f32,
+    initialized: bool,
+
+    smooth_yaw: f32,
+    smooth_pitch: f32,
+    smooth_roll: f32,
+
+    last_sent_yaw: f32,
+    last_sent_pitch: f32,
+    last_sent_roll: f32,
+}
+
+impl Default for HeadTrackerFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeadTrackerFilter {
+    pub fn new() -> Self {
+        Self {
+            neutral_yaw: 0.0,
+            neutral_pitch: 0.0,
+            neutral_roll: 0.0,
+            initialized: false,
+            smooth_yaw: 0.0,
+            smooth_pitch: 0.0,
+            smooth_roll: 0.0,
+            last_sent_yaw: 999.0,
+            last_sent_pitch: 999.0,
+            last_sent_roll: 999.0,
+        }
+    }
+
+    pub fn recenter(&mut self) {
+        self.initialized = false;
+        self.smooth_yaw = 0.0;
+        self.smooth_pitch = 0.0;
+        self.smooth_roll = 0.0;
+        self.last_sent_yaw = 999.0;
+    }
+
+    pub fn is_calibrated(&self) -> bool {
+        self.initialized
+    }
+
+    /// Feed a raw pose sample in degrees. Returns (rel_yaw, rel_pitch, rel_roll, changed_enough).
+    pub fn update(
+        &mut self,
+        raw_yaw: f32,
+        raw_pitch: f32,
+        raw_roll: f32,
+        dt_secs: f32,
+        auto_recenter_secs: Option<f32>,
+    ) -> (f32, f32, f32, bool) {
+        if !self.initialized {
+            self.neutral_yaw = raw_yaw;
+            self.neutral_pitch = raw_pitch;
+            self.neutral_roll = raw_roll;
+            self.initialized = true;
+        } else if let Some(tau) = auto_recenter_secs {
+            if tau > 0.25 && dt_secs > 0.0 {
+                let alpha = 1.0 - (-dt_secs / tau).exp();
+                self.neutral_yaw += wrap_deg(raw_yaw - self.neutral_yaw) * alpha;
+                self.neutral_pitch += wrap_deg(raw_pitch - self.neutral_pitch) * alpha;
+                self.neutral_roll += wrap_deg(raw_roll - self.neutral_roll) * alpha;
+            }
+        }
+
+        let rel_yaw = wrap_deg(raw_yaw - self.neutral_yaw).clamp(-180.0, 180.0);
+        let rel_pitch = wrap_deg(raw_pitch - self.neutral_pitch).clamp(-85.0, 85.0);
+        let rel_roll = wrap_deg(raw_roll - self.neutral_roll).clamp(-60.0, 60.0);
+
+        // Mild exponential smoothing (~18ms time constant) for jitter suppression
+        let smooth_alpha = if dt_secs > 0.0 {
+            1.0 - (-dt_secs / 0.018).exp()
+        } else {
+            0.35
+        };
+        self.smooth_yaw += wrap_deg(rel_yaw - self.smooth_yaw) * smooth_alpha;
+        self.smooth_pitch += (rel_pitch - self.smooth_pitch) * smooth_alpha;
+        self.smooth_roll += (rel_roll - self.smooth_roll) * smooth_alpha;
+
+        // Deadband of 0.6 degrees avoids unnecessary PipeWire convolver reloads while still
+        const DEADBAND_DEG: f32 = 0.6;
+        let delta = wrap_deg(self.smooth_yaw - self.last_sent_yaw)
+            .abs()
+            .max((self.smooth_pitch - self.last_sent_pitch).abs())
+            .max((self.smooth_roll - self.last_sent_roll).abs());
+
+        let changed = delta >= DEADBAND_DEG;
+        if changed {
+            self.last_sent_yaw = self.smooth_yaw;
+            self.last_sent_pitch = self.smooth_pitch;
+            self.last_sent_roll = self.smooth_roll;
+        }
+
+        (self.smooth_yaw, self.smooth_pitch, self.smooth_roll, changed)
+    }
+}
+
+pub fn wrap_deg(mut deg: f32) -> f32 {
+    while deg > 180.0 {
+        deg -= 360.0;
+    }
+    while deg < -180.0 {
+        deg += 360.0;
+    }
+    deg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_head_left_moves_center_speaker_right() {
+        let (az, el) = rotated_speakers_71(30.0, 0.0, 0.0, 1.0);
+        // Center speaker (index 2, base az=0) should now be at 330° (30° to the right)
+        assert!((az[2] - 330.0).abs() < 0.05, "got az={}", az[2]);
+        assert!(el[2].abs() < 0.05, "got el={}", el[2]);
+        // Front-left speaker (index 0, base az=30) should now be straight ahead (0°)
+        assert!(az[0].abs() < 0.05 || (az[0] - 360.0).abs() < 0.05, "got az={}", az[0]);
+    }
+
+    #[test]
+    fn turn_head_right_moves_center_speaker_left() {
+        let (az, el) = rotated_speakers_71(-45.0, 0.0, 0.0, 1.0);
+        assert!((az[2] - 45.0).abs() < 0.05, "got az={}", az[2]);
+        assert!(el[2].abs() < 0.05);
+    }
+
+    #[test]
+    fn tilt_head_up_moves_center_speaker_down() {
+        let (az, el) = rotated_speakers_71(0.0, 20.0, 0.0, 1.0);
+        assert!(az[2].abs() < 0.05 || (az[2] - 360.0).abs() < 0.05);
+        assert!((el[2] - (-20.0)).abs() < 0.05, "got el={}", el[2]);
+    }
+
+    #[test]
+    fn auto_recenter_drifts_back_to_zero() {
+        let mut f = HeadTrackerFilter::new();
+        f.update(0.0, 0.0, 0.0, 0.02, Some(2.0));
+        // Hold head at +40° for 10 seconds with 2s time constant
+        let mut y = 0.0;
+        for _ in 0..500 {
+            let (ny, _, _, _) = f.update(40.0, 0.0, 0.0, 0.02, Some(2.0));
+            y = ny;
+        }
+        assert!(y.abs() < 1.0, "expected drift near 0, got {y}");
+    }
+}

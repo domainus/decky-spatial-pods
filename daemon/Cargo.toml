@@ -1,0 +1,18 @@
+[package]
+name = "spatialpods-daemon"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "PipeWire 7.1 SOFA spatial audio & AirPods head-tracking daemon for Decky Loader and MagicPods"
+
+[dependencies]
+futures-util = "0.3"
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["full"] }
+tokio-tungstenite = "0.26"
+
+[build-dependencies]
+cc = "1.2"
+pkg-config = "0.3"

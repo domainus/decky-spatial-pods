@@ -1,0 +1,11 @@
+{
+  "name": "SpatialPods",
+  "author": "Ryan (domainus)",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["audio", "spatial-audio", "airpods", "magicpods", "pipewire", "bluetooth"],
+    "description": "Static and head-tracked 7.1 SOFA spatial audio for AirPods and wireless headphones on SteamOS, with native MagicPods integration.",
+    "image": "https://raw.githubusercontent.com/domainus/decky-spatial-pods/main/docs/preview.png"
+  }
+}

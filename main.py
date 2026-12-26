@@ -1,0 +1,312 @@
+import asyncio
+import json
+import os
+import pwd
+import socket
+import stat
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import decky
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "mode": "off",
+    "hrtf_profile": "mit_kemar_normal",
+    "anchor": "fixed_screen",
+    "auto_recenter_secs": 8.0,
+    "tracking_gain": 1.0,
+    "speaker_radius": 2.0,
+    "invert_yaw": False,
+    "invert_pitch": False,
+    "imu_source": "auto",
+    "opentrack_port": 4242,
+    "auto_activate_on_airpods": False,
+    "pause_on_ear_remove": True,
+    "target_sink": None,
+}
+
+
+class Plugin:
+    def __init__(self) -> None:
+        self._daemon_proc: Optional[subprocess.Popen] = None
+        self._settings_path = Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "settings.json"
+        self._plugin_dir = Path(decky.DECKY_PLUGIN_DIR)
+        self._socket_path = self._resolve_runtime_dir() / "spatialpods.sock"
+        self._state: Dict[str, Any] = {
+            "global": dict(DEFAULT_CONFIG),
+            "per_game": {},
+            "use_per_game": False,
+        }
+        self._active_app_id: Optional[str] = None
+
+    def _resolve_deck_user(self) -> tuple[int, int, str]:
+        user_name = getattr(decky, "DECKY_USER", None) or "deck"
+        try:
+            pw = pwd.getpwnam(user_name)
+            return pw.pw_uid, pw.pw_gid, pw.pw_dir
+        except KeyError:
+            return os.getuid(), os.getgid(), os.path.expanduser("~")
+
+    def _resolve_runtime_dir(self) -> Path:
+        uid, _, _ = self._resolve_deck_user()
+        candidate = Path(f"/run/user/{uid}")
+        if candidate.is_dir():
+            return candidate
+        return Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+
+    def _load_settings(self) -> None:
+        try:
+            if self._settings_path.exists():
+                data = json.loads(self._settings_path.read_text(encoding="utf-8"))
+                merged_global = dict(DEFAULT_CONFIG)
+                merged_global.update(data.get("global", {}))
+                self._state["global"] = merged_global
+                self._state["per_game"] = data.get("per_game", {})
+                self._state["use_per_game"] = bool(data.get("use_per_game", False))
+        except Exception as exc:
+            decky.logger.error(f"Failed to load settings: {exc}")
+
+    def _save_settings(self) -> None:
+        try:
+            self._settings_path.parent.mkdir(parents=True, exist_ok=True)
+            self._settings_path.write_text(
+                json.dumps(self._state, indent=2), encoding="utf-8"
+            )
+        except Exception as exc:
+            decky.logger.error(f"Failed to save settings: {exc}")
+
+    def _effective_config(self) -> Dict[str, Any]:
+        cfg = dict(DEFAULT_CONFIG)
+        cfg.update(self._state.get("global", {}))
+        if (
+            self._state.get("use_per_game")
+            and self._active_app_id
+            and self._active_app_id in self._state.get("per_game", {})
+        ):
+            cfg.update(self._state["per_game"][self._active_app_id])
+        return cfg
+
+    def _find_daemon_bin(self) -> Optional[Path]:
+        candidates = [
+            self._plugin_dir / "bin" / "spatialpods-daemon",
+            self._plugin_dir / "daemon" / "target" / "release" / "spatialpods-daemon",
+            self._plugin_dir / "daemon" / "target" / "debug" / "spatialpods-daemon",
+        ]
+        for path in candidates:
+            if path.exists():
+                return path
+        return None
+
+    def _start_daemon(self) -> bool:
+        if self._daemon_proc and self._daemon_proc.poll() is None:
+            return True
+
+        bin_path = self._find_daemon_bin()
+        if not bin_path:
+            decky.logger.error("spatialpods-daemon binary not found in plugin bin/")
+            return False
+
+        try:
+            mode = bin_path.stat().st_mode
+            if not (mode & stat.S_IXUSR):
+                bin_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError as exc:
+            decky.logger.warning(f"Could not chmod daemon binary: {exc}")
+
+        uid, gid, home_dir = self._resolve_deck_user()
+        runtime_dir = self._resolve_runtime_dir()
+        self._socket_path = runtime_dir / "spatialpods.sock"
+
+        env = os.environ.copy()
+        env.pop("LD_LIBRARY_PATH", None)
+        env.pop("LD_PRELOAD", None)
+        env["HOME"] = home_dir
+        env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/bus"
+
+        cmd = [
+            str(bin_path),
+            "--assets-dir",
+            str(self._plugin_dir / "assets"),
+            "--socket",
+            str(self._socket_path),
+        ]
+
+        preexec = None
+        if os.geteuid() == 0 and uid != 0:
+            def _drop_privs() -> None:
+                os.setgid(gid)
+                os.setuid(uid)
+            preexec = _drop_privs
+
+        try:
+            self._daemon_proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                preexec_fn=preexec,
+            )
+            decky.logger.info(f"Started spatialpods-daemon (pid={self._daemon_proc.pid})")
+            return True
+        except OSError as exc:
+            decky.logger.error(f"Failed to start spatialpods-daemon: {exc}")
+            return False
+
+    def _stop_daemon(self) -> None:
+        try:
+            self._send_ipc({"cmd": "shutdown"}, timeout=0.6)
+        except Exception:
+            pass
+        if self._daemon_proc and self._daemon_proc.poll() is None:
+            self._daemon_proc.terminate()
+            try:
+                self._daemon_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._daemon_proc.kill()
+                self._daemon_proc.wait(timeout=1.0)
+        self._daemon_proc = None
+
+    def _send_ipc(self, payload: Dict[str, Any], timeout: float = 2.0) -> Dict[str, Any]:
+        if not self._socket_path.exists():
+            return {"ok": False, "error": "spatialpods-daemon socket not available"}
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(self._socket_path))
+            raw = (json.dumps(payload) + "\n").encode("utf-8")
+            sock.sendall(raw)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+            text = b"".join(chunks).decode("utf-8", errors="replace").splitlines()[0]
+            return json.loads(text)
+
+    def _check_bluez_device_id(self) -> Dict[str, Any]:
+        conf_path = Path("/etc/bluetooth/main.conf")
+        apple_spoof = False
+        if conf_path.exists():
+            try:
+                for line in conf_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("#") or not stripped:
+                        continue
+                    if stripped.lower().startswith("deviceid") and "004c" in stripped.lower():
+                        apple_spoof = True
+                        break
+            except OSError:
+                pass
+        return {
+            "apple_device_id_configured": apple_spoof,
+            "config_path": str(conf_path),
+        }
+
+    # --- Decky lifecycle ---
+
+    async def _main(self) -> None:
+        self._load_settings()
+        if self._start_daemon():
+            for _ in range(25):
+                if self._socket_path.exists():
+                    break
+                await asyncio.sleep(0.1)
+            try:
+                self._send_ipc({"cmd": "set_config", "config": self._effective_config()})
+            except Exception as exc:
+                decky.logger.warning(f"Initial config sync failed: {exc}")
+
+    async def _unload(self) -> None:
+        self._stop_daemon()
+
+    # --- Frontend RPC methods ---
+
+    async def get_status(self) -> Dict[str, Any]:
+        if not (self._daemon_proc and self._daemon_proc.poll() is None):
+            self._start_daemon()
+            await asyncio.sleep(0.25)
+
+        try:
+            resp = self._send_ipc({"cmd": "get_status"})
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+
+        resp["use_per_game"] = self._state.get("use_per_game", False)
+        resp["active_app_id"] = self._active_app_id
+        resp["has_game_override"] = bool(
+            self._active_app_id
+            and self._active_app_id in self._state.get("per_game", {})
+        )
+        resp["bluez"] = self._check_bluez_device_id()
+        return resp
+
+    async def set_config(self, partial: Dict[str, Any]) -> Dict[str, Any]:
+        if self._state.get("use_per_game") and self._active_app_id:
+            per_game = self._state.setdefault("per_game", {})
+            entry = per_game.setdefault(self._active_app_id, {})
+            entry.update(partial)
+        else:
+            self._state["global"].update(partial)
+
+        self._save_settings()
+        cfg = self._effective_config()
+        try:
+            resp = self._send_ipc({"cmd": "set_config", "config": cfg})
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        resp["use_per_game"] = self._state.get("use_per_game", False)
+        resp["active_app_id"] = self._active_app_id
+        resp["bluez"] = self._check_bluez_device_id()
+        return resp
+
+    async def recenter(self) -> Dict[str, Any]:
+        try:
+            return self._send_ipc({"cmd": "recenter"})
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def set_active_app(self, app_id: Optional[str]) -> Dict[str, Any]:
+        self._active_app_id = str(app_id) if app_id else None
+        try:
+            return self._send_ipc(
+                {"cmd": "set_config", "config": self._effective_config()}
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def set_use_per_game(self, enabled: bool) -> Dict[str, Any]:
+        self._state["use_per_game"] = bool(enabled)
+        if enabled and self._active_app_id:
+            per_game = self._state.setdefault("per_game", {})
+            per_game.setdefault(self._active_app_id, dict(self._state["global"]))
+        self._save_settings()
+        try:
+            resp = self._send_ipc(
+                {"cmd": "set_config", "config": self._effective_config()}
+            )
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        resp["use_per_game"] = self._state["use_per_game"]
+        return resp
+
+    async def restart_daemon(self) -> Dict[str, Any]:
+        self._stop_daemon()
+        await asyncio.sleep(0.2)
+        started = self._start_daemon()
+        if started:
+            for _ in range(20):
+                if self._socket_path.exists():
+                    break
+                await asyncio.sleep(0.1)
+            try:
+                return self._send_ipc(
+                    {"cmd": "set_config", "config": self._effective_config()}
+                )
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": "Failed to restart spatialpods-daemon"}

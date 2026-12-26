@@ -1,0 +1,32 @@
+#ifndef SPATIALPODS_PW_BRIDGE_H
+#define SPATIALPODS_PW_BRIDGE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SpPwBridge SpPwBridge;
+
+SpPwBridge* sp_pw_new(const char* target_node_name);
+void sp_pw_free(SpPwBridge* bridge);
+uint32_t sp_pw_get_node_id(SpPwBridge* bridge);
+int sp_pw_is_connected(SpPwBridge* bridge);
+
+/*
+ * Updates all 7 spatializer nodes (FL, FR, FC, RL, RR, SL, SR) in one
+ * SPA_PARAM_Props call. Returns 0 on success, negative errno on failure.
+ */
+int sp_pw_update_speakers(
+    SpPwBridge* bridge,
+    const float az[7],
+    const float el[7],
+    float radius
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SPATIALPODS_PW_BRIDGE_H */

@@ -1,0 +1,413 @@
+use std::ffi::{c_float, c_int, CString};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::config::BASE_SPEAKERS_71;
+
+#[repr(C)]
+struct SpPwBridge {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn sp_pw_new(target_node_name: *const std::ffi::c_char) -> *mut SpPwBridge;
+    fn sp_pw_free(bridge: *mut SpPwBridge);
+    fn sp_pw_get_node_id(bridge: *mut SpPwBridge) -> u32;
+    fn sp_pw_is_connected(bridge: *mut SpPwBridge) -> c_int;
+    fn sp_pw_update_speakers(
+        bridge: *mut SpPwBridge,
+        az: *const c_float,
+        el: *const c_float,
+        radius: c_float,
+    ) -> c_int;
+}
+
+pub const VIRTUAL_SINK_NAME: &str = "spatialpods_virtual_71";
+
+pub struct PwParamClient {
+    ptr: *mut SpPwBridge,
+}
+
+// SpPwBridge synchronizes all PipeWire access internally via pw_thread_loop_lock.
+unsafe impl Send for PwParamClient {}
+unsafe impl Sync for PwParamClient {}
+
+impl PwParamClient {
+    pub fn connect(node_name: &str) -> Option<Self> {
+        let cname = CString::new(node_name).ok()?;
+        let ptr = unsafe { sp_pw_new(cname.as_ptr()) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn node_id(&self) -> u32 {
+        unsafe { sp_pw_get_node_id(self.ptr) }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        unsafe { sp_pw_is_connected(self.ptr) != 0 }
+    }
+
+    pub fn update_speakers(&self, az: &[f32; 7], el: &[f32; 7], radius: f32) -> Result<(), i32> {
+        let rc = unsafe { sp_pw_update_speakers(self.ptr, az.as_ptr(), el.as_ptr(), radius) };
+        // PipeWire SPA returns >= 0 on success (including SPA_RESULT_ASYNC_SEQ bit 0x40000000).
+        if rc >= 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+}
+
+impl Drop for PwParamClient {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { sp_pw_free(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+pub struct PipeWireEngine {
+    child: Option<Child>,
+    bridge: Option<PwParamClient>,
+    active_sofa: Option<PathBuf>,
+    active_target_sink: Option<String>,
+    previous_default_sink: Option<String>,
+    conf_path: PathBuf,
+}
+
+impl PipeWireEngine {
+    pub fn new() -> Self {
+        let runtime_dir =
+            std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+        let conf_path = PathBuf::from(runtime_dir).join("spatialpods-filter-chain.conf");
+        Self {
+            child: None,
+            bridge: PwParamClient::connect(VIRTUAL_SINK_NAME),
+            active_sofa: None,
+            active_target_sink: None,
+            previous_default_sink: None,
+            conf_path,
+        }
+    }
+
+    pub fn is_active(&mut self) -> bool {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return true,
+                _ => {
+                    self.child = None;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn node_id(&self) -> u32 {
+        self.bridge.as_ref().map(|b| b.node_id()).unwrap_or(0)
+    }
+
+    pub fn active_target_sink(&self) -> Option<String> {
+        self.active_target_sink.clone()
+    }
+
+    pub fn ensure_started(
+        &mut self,
+        sofa_path: &Path,
+        target_sink: Option<&str>,
+        radius: f32,
+    ) -> Result<u32, String> {
+        let desired_target = target_sink.map(|s| s.to_string());
+        let same_config = self.is_active()
+            && self.active_sofa.as_deref() == Some(sofa_path)
+            && self.active_target_sink == desired_target;
+
+        if same_config {
+            return Ok(self.node_id());
+        }
+
+        // Capture current default sink before taking over.
+        if self.previous_default_sink.is_none() {
+            if let Some(cur) = get_default_sink_name() {
+                if cur != VIRTUAL_SINK_NAME {
+                    self.previous_default_sink = Some(cur);
+                }
+            }
+        }
+
+        self.stop_process_only();
+
+        let conf = build_filter_chain_conf(sofa_path, target_sink, radius);
+        std::fs::write(&self.conf_path, conf)
+            .map_err(|e| format!("failed to write filter-chain config: {e}"))?;
+
+        let pw_bin = if Path::new("/usr/bin/pipewire").exists() {
+            "/usr/bin/pipewire"
+        } else {
+            "pipewire"
+        };
+
+        let child = Command::new(pw_bin)
+            .arg("-c")
+            .arg(&self.conf_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn {pw_bin}: {e}"))?;
+
+        self.child = Some(child);
+        self.active_sofa = Some(sofa_path.to_path_buf());
+        self.active_target_sink = desired_target;
+
+        if self.bridge.is_none() || !self.bridge.as_ref().unwrap().is_connected() {
+            self.bridge = PwParamClient::connect(VIRTUAL_SINK_NAME);
+        }
+
+        // Wait up to 2.5s for PipeWire to register the virtual sink node.
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < deadline {
+            if !self.is_active() {
+                return Err("PipeWire filter-chain exited prematurely".to_string());
+            }
+            let id = self.node_id();
+            if id != 0 {
+                let _ = set_default_sink_by_id(id);
+                return Ok(id);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        // Fallback lookup via pw-dump if registry callback lagged.
+        if let Some(id) = find_node_id_by_name(VIRTUAL_SINK_NAME) {
+            let _ = set_default_sink_by_id(id);
+            return Ok(id);
+        }
+
+        Err("timed out waiting for SpatialPods Virtual 7.1 PipeWire node".to_string())
+    }
+
+    pub fn update_speakers(&mut self, az: &[f32; 7], el: &[f32; 7], radius: f32) -> Result<(), String> {
+        let Some(bridge) = self.bridge.as_ref() else {
+            return Err("PipeWire bridge not connected".to_string());
+        };
+        if bridge.node_id() == 0 {
+            return Err("SpatialPods virtual sink node not registered".to_string());
+        }
+        bridge
+            .update_speakers(az, el, radius)
+            .map_err(|rc| format!("pw_node_set_param failed: {rc}"))
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_process_only();
+        // Restore underlying Bluetooth sink or previous default sink.
+        let restore_target = self
+            .active_target_sink
+            .take()
+            .or_else(|| self.previous_default_sink.take());
+        if let Some(name) = restore_target {
+            if let Some(id) = find_node_id_by_name(&name) {
+                let _ = set_default_sink_by_id(id);
+            }
+        }
+        self.active_sofa = None;
+    }
+
+    fn stop_process_only(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for PipeWireEngine {
+    fn drop(&mut self) {
+        self.stop();
+        if self.conf_path.exists() {
+            let _ = std::fs::remove_file(&self.conf_path);
+        }
+    }
+}
+
+fn escape_spa_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+pub fn build_filter_chain_conf(sofa_path: &Path, target_sink: Option<&str>, radius: f32) -> String {
+    let sofa = escape_spa_string(&sofa_path.to_string_lossy());
+    let r = radius.clamp(0.5, 10.0);
+    let names = ["spFL", "spFR", "spFC", "spRL", "spRR", "spSL", "spSR"];
+
+    let mut nodes = String::new();
+    for (idx, name) in names.iter().enumerate() {
+        let (az, el) = BASE_SPEAKERS_71[idx];
+        nodes.push_str(&format!(
+            "                    {{ type = sofa label = spatializer name = {name} config = {{ filename = \"{sofa}\" }} control = {{ \"Azimuth\" = {az:.2} \"Elevation\" = {el:.2} \"Radius\" = {r:.2} }} }}\n"
+        ));
+    }
+
+    let target_prop = match target_sink {
+        Some(t) if !t.is_empty() => {
+            format!("                target.object  = \"{}\"\n", escape_spa_string(t))
+        }
+        _ => String::new(),
+    };
+
+    format!(
+        r#"context.properties = {{
+    log.level = 1
+}}
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}}
+context.modules = [
+    {{ name = libpipewire-module-rt
+        args = {{ nice.level = -11 }}
+        flags = [ ifexists nofail ]
+    }}
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-adapter }}
+    {{ name = libpipewire-module-filter-chain
+        args = {{
+            node.description = "SpatialPods Virtual 7.1"
+            media.name       = "SpatialPods Virtual 7.1"
+            filter.graph = {{
+                nodes = [
+{nodes}                    {{ type = builtin label = bq_lowpass name = lfeLP control = {{ "Freq" = 120.0 "Q" = 0.707 }} }}
+                    {{ type = builtin label = mixer name = mixL control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.85 "Gain 4" = 0.85 "Gain 5" = 0.85 "Gain 6" = 0.85 "Gain 7" = 0.85 "Gain 8" = 0.5 }} }}
+                    {{ type = builtin label = mixer name = mixR control = {{ "Gain 1" = 1.0 "Gain 2" = 1.0 "Gain 3" = 0.85 "Gain 4" = 0.85 "Gain 5" = 0.85 "Gain 6" = 0.85 "Gain 7" = 0.85 "Gain 8" = 0.5 }} }}
+                ]
+                links = [
+                    {{ output = "spFL:Out L" input = "mixL:In 1" }}
+                    {{ output = "spFL:Out R" input = "mixR:In 1" }}
+                    {{ output = "spFR:Out L" input = "mixL:In 2" }}
+                    {{ output = "spFR:Out R" input = "mixR:In 2" }}
+                    {{ output = "spFC:Out L" input = "mixL:In 3" }}
+                    {{ output = "spFC:Out R" input = "mixR:In 3" }}
+                    {{ output = "spRL:Out L" input = "mixL:In 4" }}
+                    {{ output = "spRL:Out R" input = "mixR:In 4" }}
+                    {{ output = "spRR:Out L" input = "mixL:In 5" }}
+                    {{ output = "spRR:Out R" input = "mixR:In 5" }}
+                    {{ output = "spSL:Out L" input = "mixL:In 6" }}
+                    {{ output = "spSL:Out R" input = "mixR:In 6" }}
+                    {{ output = "spSR:Out L" input = "mixL:In 7" }}
+                    {{ output = "spSR:Out R" input = "mixR:In 7" }}
+                    {{ output = "lfeLP:Out"  input = "mixL:In 8" }}
+                    {{ output = "lfeLP:Out"  input = "mixR:In 8" }}
+                ]
+                inputs  = [ "spFL:In" "spFR:In" "spFC:In" "lfeLP:In" "spRL:In" "spRR:In" "spSL:In" "spSR:In" ]
+                outputs = [ "mixL:Out" "mixR:Out" ]
+            }}
+            capture.props = {{
+                node.name      = "{VIRTUAL_SINK_NAME}"
+                media.class    = "Audio/Sink"
+                audio.channels = 8
+                audio.position = [ FL FR FC LFE RL RR SL SR ]
+            }}
+            playback.props = {{
+                node.name      = "spatialpods_output"
+                node.passive   = true
+                audio.channels = 2
+                audio.position = [ FL FR ]
+{target_prop}            }}
+        }}
+    }}
+]
+"#
+    )
+}
+
+fn tool_bin(name: &str) -> String {
+    let usr = format!("/usr/bin/{name}");
+    if Path::new(&usr).exists() {
+        usr
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn find_bluetooth_sink_for_mac(mac: Option<&str>) -> Option<String> {
+    let output = Command::new(tool_bin("pw-dump")).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let arr = val.as_array()?;
+    let mac_under = mac.map(|m| m.replace(':', "_").to_uppercase());
+
+    let mut fallback: Option<String> = None;
+    for obj in arr {
+        let props = obj.get("info").and_then(|i| i.get("props"));
+        let Some(props) = props else { continue };
+        if props.get("media.class").and_then(|v| v.as_str()) != Some("Audio/Sink") {
+            continue;
+        }
+        let Some(name) = props.get("node.name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !name.starts_with("bluez_output.") {
+            continue;
+        }
+        if let Some(ref m) = mac_under {
+            if name.to_uppercase().contains(m) {
+                return Some(name.to_string());
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some(name.to_string());
+        }
+    }
+    fallback
+}
+
+pub fn find_node_id_by_name(node_name: &str) -> Option<u32> {
+    let output = Command::new(tool_bin("pw-dump")).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    for obj in val.as_array()? {
+        let name = obj
+            .get("info")
+            .and_then(|i| i.get("props"))
+            .and_then(|p| p.get("node.name"))
+            .and_then(|v| v.as_str());
+        if name == Some(node_name) {
+            return obj.get("id").and_then(|v| v.as_u64()).map(|v| v as u32);
+        }
+    }
+    None
+}
+
+pub fn get_default_sink_name() -> Option<String> {
+    let output = Command::new(tool_bin("pactl"))
+        .arg("get-default-sink")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+pub fn set_default_sink_by_id(id: u32) -> bool {
+    Command::new(tool_bin("wpctl"))
+        .args(["set-default", &id.to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}

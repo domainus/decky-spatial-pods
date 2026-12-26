@@ -1,0 +1,24 @@
+# Portable SteamOS-compatible builder (Ubuntu 22.04 / glibc 2.35)
+FROM ubuntu:22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    curl \
+    libpipewire-0.3-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /app
+COPY daemon/Cargo.toml daemon/build.rs ./
+COPY daemon/csrc ./csrc
+COPY daemon/src ./src
+
+RUN cargo build --release
+
+FROM scratch AS export
+COPY --from=builder /app/target/release/spatialpods-daemon /spatialpods-daemon
