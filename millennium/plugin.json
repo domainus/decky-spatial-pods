@@ -3,6 +3,6 @@
   "name": "spatial-pods",
   "common_name": "SpatialPods",
   "description": "Static and head-tracked 7.1 SOFA spatial audio for AirPods and wireless headphones on Linux/Bazzite, with native MagicPods integration.",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "backendType": "lua"
 }

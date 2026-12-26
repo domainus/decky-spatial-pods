@@ -68,7 +68,8 @@ jobs:
           chmod +x out/SpatialPods-Millennium/app/millennium/daemon.py
           install -m 755 bin/spatialpods-daemon out/SpatialPods-Millennium/app/bin/spatialpods-daemon
           cp -r assets out/SpatialPods-Millennium/app/assets
-          (cd out/SpatialPods-Millennium && zip -r ../SpatialPods-Millennium.zip plugin app)
+          cp -r plasma out/SpatialPods-Millennium/plasma
+          (cd out/SpatialPods-Millennium && zip -r ../SpatialPods-Millennium.zip plugin app plasma)
 
       - name: Build patched MagicPodsCore (head-tracking)
         run: |

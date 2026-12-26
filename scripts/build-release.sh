@@ -67,12 +67,13 @@ cp millennium/daemon.py "$MILL_DIR/app/millennium/daemon.py"
 chmod +x "$MILL_DIR/app/millennium/daemon.py"
 install -m 755 bin/spatialpods-daemon "$MILL_DIR/app/bin/spatialpods-daemon"
 cp -r assets "$MILL_DIR/app/assets"
+cp -r plasma "$MILL_DIR/plasma"
 
 MILL_ZIP="$ROOT_DIR/out/SpatialPods-Millennium.zip"
 if [ -e "$MILL_ZIP" ]; then
   rm -- "$MILL_ZIP"
 fi
-(cd "$MILL_DIR" && zip -r "$MILL_ZIP" plugin app)
+(cd "$MILL_DIR" && zip -r "$MILL_ZIP" plugin app plasma)
 
 echo "==> Packaged plugins at $ZIP_PATH and $MILL_ZIP"
 ls -lh "$ZIP_PATH" "$MILL_ZIP" bin/spatialpods-daemon

@@ -509,6 +509,23 @@ class Plugin:
                 if (app_src / "assets").is_dir():
                     shutil.copytree(app_src / "assets", app_dest / "assets", dirs_exist_ok=True)
 
+                plasma_src = extract_dir / "plasma" / "com.domainus.spatialpods"
+                if plasma_src.is_dir() and shutil.which("kpackagetool6"):
+                    has_existing = (
+                        subprocess.run(
+                            ["kpackagetool6", "--type", "Plasma/Applet", "--show", "com.domainus.spatialpods"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        ).returncode
+                        == 0
+                    )
+                    if has_existing:
+                        subprocess.run(
+                            ["kpackagetool6", "--type", "Plasma/Applet", "--upgrade", str(plasma_src)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+
                 # Restart user bridge service asynchronously after HTTP response flushes.
                 subprocess.Popen(
                     [
