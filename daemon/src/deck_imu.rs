@@ -474,6 +474,7 @@ mod tests {
             enabled: false,
             delay_secs: 3.0,
             glide_secs: 4.0,
+            horizon_lock: true,
         };
         let q_ap_neutral = Quat::new(0.85, 0.35, 0.15, -0.36).normalize();
         let q_deck_neutral = Quat::new(0.92, -0.30, 0.10, 0.22).normalize();

@@ -19,6 +19,7 @@ PlasmoidItem {
     property bool busy: false
     property bool checkingUpdate: false
     property bool updating: false
+    property bool installingMp: false
     property string bannerError: ""
     property string statusNote: ""
     property bool sliderDragging: false
@@ -27,6 +28,11 @@ PlasmoidItem {
     readonly property var st: resp && resp.status ? resp.status : null
     readonly property var cfg: st && st.config ? st.config : null
     readonly property var dev: st && st.active_device ? st.active_device : null
+    readonly property var mpEnv: resp && resp.magicpods_env ? resp.magicpods_env : null
+    readonly property bool mpInstalled: Boolean((mpEnv && mpEnv.plugin_installed) || (st && st.magicpods_connected))
+    readonly property bool mpPatched: Boolean((dev && dev.magicpods_head_tracking_api) || (mpEnv && mpEnv.head_tracking_patched))
+    readonly property bool mpAutoSwitchPatched: Boolean(mpEnv && mpEnv.auto_switch_patched)
+    readonly property bool mpOverwritten: Boolean(mpEnv && mpEnv.patch_overwritten && !mpPatched)
     readonly property string mode: cfg ? (cfg.mode || "off") : "off"
     readonly property bool isActive: st ? Boolean(st.pipewire_active) : false
     readonly property bool isHeadTracked: mode === "head_tracked"
@@ -45,7 +51,7 @@ PlasmoidItem {
     }
 
     toolTipSubText: {
-        if (!st) return bannerError || "Start spatialpods-millennium.service"
+        if (!st) return bannerError || "Start spatialpods.service"
         var parts = []
         if (dev && dev.connected) parts.push(dev.name)
         if (isHeadTracked && st.pose && st.pose.packets_per_sec > 0) {
@@ -101,7 +107,7 @@ PlasmoidItem {
         xhr.open("POST", daemonUrl + "/rpc")
         xhr.setRequestHeader("Content-Type", "application/json")
         xhr.setRequestHeader("X-SpatialPods-Token", daemonToken)
-        xhr.timeout = 12000
+        xhr.timeout = (method === "install_magicpods_core" || method === "apply_update") ? 95000 : 12000
         xhr.onreadystatechange = function() {
             if (xhr.readyState !== XMLHttpRequest.DONE) return
             if (xhr.status === 401 || xhr.status === 0) {
@@ -157,6 +163,22 @@ PlasmoidItem {
         sliderDebounce.restart()
     }
 
+    function installMagicPodsCore() {
+        installingMp = true
+        statusNote = "Downloading patched MagicPodsCore…"
+        rpcCall("install_magicpods_core", [], function(data) {
+            installingMp = false
+            if (data && data.ok) {
+                statusNote = data.message || "Patched MagicPodsCore installed"
+                bannerError = ""
+                fetchStatus()
+            } else {
+                statusNote = ""
+                bannerError = (data && data.error) ? data.error : "Failed to install MagicPodsCore"
+            }
+        })
+    }
+
     function checkUpdates(force) {
         checkingUpdate = true
         statusNote = ""
@@ -195,7 +217,7 @@ PlasmoidItem {
             var out = (data["stdout"] || "").trim()
             daemonInfoSource.disconnectSource(sourceName)
             if (!out) {
-                bannerError = "SpatialPods service offline (spatialpods-millennium.service)"
+                bannerError = "SpatialPods service offline (spatialpods.service)"
                 return
             }
             try {
@@ -365,6 +387,51 @@ PlasmoidItem {
                     }
                 }
 
+                // MagicPodsCore overwrite / stock guard banner
+                Rectangle {
+                    visible: root.mpInstalled && !root.mpPatched
+                    Layout.fillWidth: true
+                    radius: Kirigami.Units.smallSpacing
+                    color: Qt.rgba(Kirigami.Theme.neutralTextColor.r, Kirigami.Theme.neutralTextColor.g, Kirigami.Theme.neutralTextColor.b, 0.16)
+                    border.color: Kirigami.Theme.neutralTextColor
+                    border.width: 1
+                    implicitHeight: mpGuardCol.implicitHeight + Kirigami.Units.smallSpacing * 2
+
+                    ColumnLayout {
+                        id: mpGuardCol
+                        anchors.fill: parent
+                        anchors.margins: Kirigami.Units.smallSpacing
+                        spacing: 4
+
+                        PlasmaComponents3.Label {
+                            text: root.mpOverwritten
+                                ? "MagicPods update overwrote patch"
+                                : "Stock MagicPodsCore detected"
+                            font.bold: true
+                            font.pointSize: Kirigami.Theme.smallFont.pointSize
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                        }
+                        PlasmaComponents3.Label {
+                            text: root.mpOverwritten
+                                ? "Re-apply patched MagicPodsCore to restore Head Tracking + Seamless Auto-Switch."
+                                : "Install patched MagicPodsCore for shared Head Tracking + Seamless Auto-Switch."
+                            opacity: 0.85
+                            font.pointSize: Kirigami.Theme.smallFont.pointSize
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                        }
+                        PlasmaComponents3.Button {
+                            Layout.fillWidth: true
+                            enabled: !root.installingMp && !root.busy
+                            text: root.installingMp
+                                ? "Installing MagicPodsCore…"
+                                : (root.mpOverwritten ? "Re-apply Patched MagicPodsCore" : "Install Patched MagicPodsCore")
+                            onClicked: root.installMagicPodsCore()
+                        }
+                    }
+                }
+
                 // Error banner
                 PlasmaComponents3.Label {
                     visible: Boolean(root.bannerError || (root.st && root.st.last_error))
@@ -460,6 +527,61 @@ PlasmoidItem {
                         }
                     }
 
+                    // Visual Head-Tracking Compass Bar (-90° L to +90° R)
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        PlasmaComponents3.Label {
+                            text: "L"
+                            opacity: 0.6
+                            font.pointSize: Kirigami.Theme.smallFont.pointSize
+                        }
+                        Rectangle {
+                            id: compassTrack
+                            Layout.fillWidth: true
+                            height: 14
+                            radius: 7
+                            color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.10)
+                            border.color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.20)
+                            border.width: 1
+
+                            // Center tick
+                            Rectangle {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 2
+                                height: parent.height - 4
+                                radius: 1
+                                color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.35)
+                            }
+
+                            // Live yaw indicator (+yaw = head turned left -> marker moves left)
+                            Rectangle {
+                                readonly property real yawClamped: (root.st && root.st.pose)
+                                    ? Math.max(-90, Math.min(90, root.st.pose.yaw_deg))
+                                    : 0
+                                readonly property real norm: 0.5 - (yawClamped / 90.0) * 0.45
+                                readonly property bool isRecentering: Boolean(root.st && root.st.pose && root.st.pose.recentering)
+                                width: 10
+                                height: 10
+                                radius: 5
+                                anchors.verticalCenter: parent.verticalCenter
+                                x: Math.max(2, Math.min(parent.width - width - 2, parent.width * norm - width / 2))
+                                color: isRecentering ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.highlightColor
+
+                                Behavior on x {
+                                    NumberAnimation { duration: 75 }
+                                }
+                            }
+                        }
+                        PlasmaComponents3.Label {
+                            text: "R"
+                            opacity: 0.6
+                            font.pointSize: Kirigami.Theme.smallFont.pointSize
+                        }
+                    }
+
                     PlasmaComponents3.Label {
                         Layout.fillWidth: true
                         font.pointSize: Kirigami.Theme.smallFont.pointSize
@@ -532,6 +654,37 @@ PlasmoidItem {
                     visible: root.mode !== "off" && root.cfg !== null
                     Layout.fillWidth: true
                     spacing: 4
+
+                    // One-tap Acoustic Quick Presets
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+
+                        PlasmaComponents3.Button {
+                            Layout.fillWidth: true
+                            enabled: !root.busy
+                            text: "Gaming"
+                            onClicked: root.rpcCall("apply_preset", ["gaming"], function(d) {
+                                if (d && d.ok) root.resp = d
+                            })
+                        }
+                        PlasmaComponents3.Button {
+                            Layout.fillWidth: true
+                            enabled: !root.busy
+                            text: "Cinema"
+                            onClicked: root.rpcCall("apply_preset", ["cinema"], function(d) {
+                                if (d && d.ok) root.resp = d
+                            })
+                        }
+                        PlasmaComponents3.Button {
+                            Layout.fillWidth: true
+                            enabled: !root.busy
+                            text: "Music"
+                            onClicked: root.rpcCall("apply_preset", ["music"], function(d) {
+                                if (d && d.ok) root.resp = d
+                            })
+                        }
+                    }
 
                     PlasmaComponents3.Label {
                         text: "HRTF Profile"
@@ -700,6 +853,27 @@ PlasmoidItem {
                     }
                 }
 
+                RowLayout {
+                    visible: root.mpInstalled && root.mpPatched
+                    Layout.fillWidth: true
+                    spacing: 4
+
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        font.pointSize: Kirigami.Theme.smallFont.pointSize
+                        opacity: 0.78
+                        elide: Text.ElideRight
+                        text: root.mpAutoSwitchPatched
+                            ? "MagicPodsCore: Patched (HT + Auto-Switch)"
+                            : "MagicPodsCore: Patched (Head Tracking)"
+                    }
+                    PlasmaComponents3.Button {
+                        enabled: !root.installingMp && !root.busy
+                        text: root.installingMp ? "Updating…" : "Update Core"
+                        onClicked: root.installMagicPodsCore()
+                    }
+                }
+
                 Kirigami.Separator { Layout.fillWidth: true }
 
                 // Footer: version + update check + daemon restart
@@ -720,7 +894,7 @@ PlasmoidItem {
                         Layout.fillWidth: true
                         font.pointSize: Kirigami.Theme.smallFont.pointSize
                         opacity: 0.65
-                        text: "v" + ((root.resp && root.resp.plugin_version) ? root.resp.plugin_version : "0.1.2")
+                        text: "v" + ((root.resp && root.resp.plugin_version) ? root.resp.plugin_version : "0.1.4")
                     }
                     PlasmaComponents3.Button {
                         enabled: !root.checkingUpdate && !root.updating

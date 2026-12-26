@@ -10,7 +10,7 @@ mod pipewire;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -34,8 +34,8 @@ use crate::math::{
 use crate::opentrack::run_opentrack_listener;
 use crate::pipewire::{
     cleanup_stale_filter_chains, detect_bluetooth_codec, find_bluetooth_sink_for_mac,
-    move_active_streams_to_sink, set_bluetooth_codec, spawn_speaker_test_sweep, PipeWireEngine,
-    PipeWireGraphParams, VIRTUAL_SINK_NAME,
+    find_node_id_by_name, move_active_streams_to_sink, set_bluetooth_codec,
+    spawn_speaker_test_sweep, PipeWireEngine, PipeWireGraphParams, VIRTUAL_SINK_NAME,
 };
 
 #[derive(Debug, Deserialize)]
@@ -217,6 +217,10 @@ impl RuntimeState {
     }
 
     fn reconcile(&mut self) {
+        self.reconcile_with_mode(false);
+    }
+
+    fn reconcile_with_mode(&mut self, from_background: bool) {
         if let Ok(mut hk) = self.hotkey_cfg.write() {
             *hk = self.config.recenter_hotkey;
         }
@@ -292,6 +296,7 @@ impl RuntimeState {
             stage_width_deg: self.config.stage_width_deg,
             lr_balance_db: self.config.lr_balance_db,
             bass_boost_db: self.config.bass_boost_db,
+            only_running_streams: from_background,
         };
         match self.pw.ensure_started(&graph_params) {
             Ok(_) => {
@@ -419,6 +424,29 @@ impl RuntimeState {
         }
     }
 
+    /// Handle wake from system suspend (S3 / s2idle) without waking warm-yielded Bluetooth sinks.
+    fn handle_system_resume(&mut self) {
+        eprintln!("[spatialpods-daemon] system resume detected; refreshing PipeWire & IMU state");
+        self.magicpods_ht_enabled_mac = None;
+        self.last_imu_sample = None;
+        self.pose.packets_per_sec = 0.0;
+        self.pose.recentering = false;
+        self.codec_cache.0 = Instant::now() - Duration::from_secs(10);
+
+        if self.pw.is_active() {
+            let target_missing = self
+                .pw
+                .active_target_sink()
+                .map(|name| find_node_id_by_name(&name).is_none())
+                .unwrap_or(false);
+            if target_missing {
+                self.pw.stop();
+            }
+        }
+        self.reconcile_with_mode(true);
+        self.check_imu_health();
+    }
+
     /// Recover from silent IMU stalls (e.g. AirPods stopped sending DEVMOTION6 after a codec switch
     /// or ear re-seat while MagicPodsCore still thinks headTracking.selected == true).
     fn check_imu_health(&mut self) {
@@ -522,6 +550,7 @@ impl RuntimeState {
                 || self.config.anchor == TrackingAnchor::AutoRecenter,
             delay_secs: self.config.auto_recenter_delay_secs,
             glide_secs: self.config.auto_recenter_secs,
+            horizon_lock: self.config.horizon_lock,
         };
 
         let (yaw, pitch, roll, changed) = if let Some(mut q) = sample.quat {
@@ -728,26 +757,43 @@ async fn main() {
         }
     });
 
-    // Periodic reconciliation & MagicPods state watcher
+    // Periodic reconciliation, sleep/resume detector & MagicPods state watcher
     let state_watch = state.clone();
     let mut mp_watch = mp_state_rx;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3));
+        let mut last_mono = Instant::now();
+        let mut last_wall = SystemTime::now();
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    let now_mono = Instant::now();
+                    let now_wall = SystemTime::now();
+                    let mono_dt = now_mono.duration_since(last_mono).as_secs_f64();
+                    let wall_dt = now_wall
+                        .duration_since(last_wall)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(mono_dt);
+                    last_mono = now_mono;
+                    last_wall = now_wall;
+
                     let mut st = state_watch.lock().await;
-                    if st.config.mode != SpatialMode::Off
-                        && (!st.pw.is_active() || st.config.auto_activate_on_airpods)
-                    {
-                        st.reconcile();
+                    // On Linux, CLOCK_MONOTONIC pauses during suspend while CLOCK_REALTIME advances.
+                    if wall_dt - mono_dt > 8.0 {
+                        st.handle_system_resume();
+                    } else {
+                        if st.config.mode != SpatialMode::Off
+                            && (!st.pw.is_active() || st.config.auto_activate_on_airpods)
+                        {
+                            st.reconcile_with_mode(true);
+                        }
+                        st.check_imu_health();
                     }
-                    st.check_imu_health();
                 }
                 changed = mp_watch.changed() => {
                     if changed.is_err() { break; }
                     let mut st = state_watch.lock().await;
-                    st.reconcile();
+                    st.reconcile_with_mode(true);
                 }
             }
         }
@@ -943,6 +989,7 @@ fn run_smoke_test(assets_dir: &Path) {
         stage_width_deg: 42.0,
         lr_balance_db: 0.0,
         bass_boost_db: 1.5,
+        only_running_streams: false,
     };
     let node_id = pw
         .ensure_started(&params)

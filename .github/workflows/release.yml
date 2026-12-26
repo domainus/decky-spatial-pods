@@ -59,13 +59,15 @@ jobs:
           mkdir -p out/SpatialPods-Millennium/plugin/backend \
                    out/SpatialPods-Millennium/plugin/.millennium/Dist \
                    out/SpatialPods-Millennium/app/bin \
-                   out/SpatialPods-Millennium/app/millennium
+                   out/SpatialPods-Millennium/app/millennium \
+                   out/SpatialPods-Millennium/app/scripts
           cp millennium/plugin.json out/SpatialPods-Millennium/plugin/plugin.json
           cp millennium/backend/main.lua out/SpatialPods-Millennium/plugin/backend/main.lua
           cp millennium/dist/index.js out/SpatialPods-Millennium/plugin/.millennium/Dist/index.js
           cp main.py package.json LICENSE README.md out/SpatialPods-Millennium/app/
           cp millennium/daemon.py out/SpatialPods-Millennium/app/millennium/daemon.py
           chmod +x out/SpatialPods-Millennium/app/millennium/daemon.py
+          install -m 755 scripts/recenter.sh out/SpatialPods-Millennium/app/scripts/recenter.sh
           install -m 755 bin/spatialpods-daemon out/SpatialPods-Millennium/app/bin/spatialpods-daemon
           cp -r assets out/SpatialPods-Millennium/app/assets
           cp -r plasma out/SpatialPods-Millennium/plasma

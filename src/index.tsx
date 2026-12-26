@@ -122,6 +122,10 @@ interface StatusResponse {
     plugin_installed: boolean;
     core_binary_present: boolean;
     stock_backup_present: boolean;
+    head_tracking_patched?: boolean;
+    auto_switch_patched?: boolean;
+    patch_overwritten?: boolean;
+    core_path?: string | null;
   };
 }
 
@@ -145,6 +149,13 @@ interface ApplyUpdateResult {
   error?: string;
 }
 
+interface ActionResult {
+  ok: boolean;
+  tag_name?: string;
+  message?: string;
+  error?: string;
+}
+
 interface RecenterEvent {
   event: string;
   source?: string;
@@ -157,6 +168,7 @@ const recenterRpc = callable<[], StatusResponse>("recenter");
 const setCodecRpc = callable<[string], StatusResponse>("set_codec");
 const testSweepRpc = callable<[], StatusResponse>("test_sweep");
 const resetTuningRpc = callable<[], StatusResponse>("reset_tuning");
+const applyPresetRpc = callable<[string], StatusResponse>("apply_preset");
 const setUsePerDeviceRpc = callable<[boolean], StatusResponse>("set_use_per_device");
 const importSofaRpc = callable<[string], StatusResponse>("import_sofa");
 const deleteCustomSofaRpc = callable<[string], StatusResponse>("delete_custom_sofa");
@@ -165,6 +177,8 @@ const setUsePerGameRpc = callable<[boolean], StatusResponse>("set_use_per_game")
 const restartDaemonRpc = callable<[], StatusResponse>("restart_daemon");
 const checkUpdateRpc = callable<[boolean], UpdateInfo>("check_update");
 const applyUpdateRpc = callable<[], ApplyUpdateResult>("apply_update");
+const installMagicPodsCoreRpc = callable<[], ActionResult>("install_magicpods_core");
+const enableAppleDeviceIdRpc = callable<[], ActionResult>("enable_apple_device_id");
 
 const MODE_OPTIONS: Array<{ data: SpatialMode; label: string }> = [
   { data: "off", label: "Off (Direct Stereo)" },
@@ -226,6 +240,9 @@ function Content() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
+  const [installingMp, setInstallingMp] = useState(false);
+  const [enablingBluez, setEnablingBluez] = useState(false);
+  const [mpMsg, setMpMsg] = useState<string | null>(null);
   const debounceRef = useRef<number | null>(null);
 
   const refresh = useCallback(async () => {
@@ -407,6 +424,62 @@ function Content() {
     }
   }, []);
 
+  const handleInstallMagicPodsCore = useCallback(async () => {
+    setInstallingMp(true);
+    setMpMsg("Downloading & verifying patched MagicPodsCore…");
+    try {
+      const res = await installMagicPodsCoreRpc();
+      const msg = res.ok
+        ? res.message || `Installed patched MagicPodsCore (${res.tag_name ?? "latest"})`
+        : res.error || "MagicPodsCore install failed";
+      setMpMsg(msg);
+      if (res.ok) {
+        try {
+          toaster.toast({
+            title: "MagicPodsCore Installed",
+            body: msg,
+            duration: 4500,
+          });
+        } catch {
+          // ignore
+        }
+        window.setTimeout(() => void refresh(), 2000);
+      }
+    } catch (err) {
+      setMpMsg(String(err));
+    } finally {
+      setInstallingMp(false);
+    }
+  }, [refresh]);
+
+  const handleEnableAppleDeviceId = useCallback(async () => {
+    setEnablingBluez(true);
+    setMpMsg("Configuring Apple DeviceID (004C) in BlueZ…");
+    try {
+      const res = await enableAppleDeviceIdRpc();
+      const msg = res.ok
+        ? res.message || "Configured Apple DeviceID (004C). Re-pair AirPods once."
+        : res.error || "Failed to configure BlueZ DeviceID";
+      setMpMsg(msg);
+      if (res.ok) {
+        try {
+          toaster.toast({
+            title: "Apple Multipoint Enabled",
+            body: msg,
+            duration: 5000,
+          });
+        } catch {
+          // ignore
+        }
+        window.setTimeout(() => void refresh(), 1500);
+      }
+    } catch (err) {
+      setMpMsg(String(err));
+    } finally {
+      setEnablingBluez(false);
+    }
+  }, [refresh]);
+
   const st = resp?.status;
   const cfg = st?.config;
   const dev = st?.active_device;
@@ -431,8 +504,13 @@ function Content() {
   const isSbcXq = Boolean(dev?.bluetooth_codec?.toLowerCase().includes("sbc_xq"));
   const earLabel = formatEarStatus(dev?.ear_status);
 
-  const mpPatched = Boolean(dev?.magicpods_head_tracking_api);
-  const mpInstalled = Boolean(resp?.magicpods_env?.plugin_installed || st?.magicpods_connected);
+  const mpEnv = resp?.magicpods_env;
+  const mpPatched = Boolean(
+    dev?.magicpods_head_tracking_api || mpEnv?.head_tracking_patched
+  );
+  const mpAutoSwitchPatched = Boolean(mpEnv?.auto_switch_patched);
+  const mpOverwritten = Boolean(mpEnv?.patch_overwritten && !mpPatched);
+  const mpInstalled = Boolean(mpEnv?.plugin_installed || st?.magicpods_connected);
 
   return (
     <>
@@ -566,6 +644,38 @@ function Content() {
 
         {mode !== "off" && cfg && (
           <>
+            <PanelSectionRow>
+              <div style={{ display: "flex", gap: "6px", width: "100%" }}>
+                {(
+                  [
+                    { id: "gaming", label: "Gaming" },
+                    { id: "cinema", label: "Cinema" },
+                    { id: "music", label: "Music" },
+                  ] as const
+                ).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void applyPresetRpc(p.id).then((next) => setResp(next))}
+                    style={{
+                      flex: 1,
+                      padding: "6px 8px",
+                      borderRadius: "4px",
+                      border: "1px solid rgba(255,255,255,0.18)",
+                      background: "rgba(255,255,255,0.08)",
+                      color: "#ffffff",
+                      fontSize: "12px",
+                      fontWeight: 600,
+                      cursor: busy ? "default" : "pointer",
+                      opacity: busy ? 0.5 : 1,
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </PanelSectionRow>
             <PanelSectionRow>
               <SliderField
                 label="Room Ambience"
@@ -728,7 +838,57 @@ function Content() {
           </PanelSectionRow>
 
           <PanelSectionRow>
-            <div style={{ fontSize: "12px", opacity: 0.85, display: "flex", flexDirection: "column", gap: "2px" }}>
+            <div style={{ fontSize: "12px", opacity: 0.9, display: "flex", flexDirection: "column", gap: "6px", width: "100%" }}>
+              {/* Visual Head-Tracking Compass Bar (-90° L to +90° R) */}
+              {(() => {
+                const rawYaw = st?.pose.yaw_deg ?? 0;
+                // +yaw = head turned left -> marker moves left of center
+                const clamped = Math.max(-90, Math.min(90, rawYaw));
+                const pct = 50 - (clamped / 90) * 46;
+                const rec = Boolean(st?.pose.recentering);
+                return (
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px", width: "100%" }}>
+                    <span style={{ fontSize: "10px", opacity: 0.6 }}>L</span>
+                    <div
+                      style={{
+                        position: "relative",
+                        flex: 1,
+                        height: "14px",
+                        borderRadius: "7px",
+                        background: "rgba(255,255,255,0.08)",
+                        border: "1px solid rgba(255,255,255,0.14)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div
+                        style={{
+                          position: "absolute",
+                          left: "50%",
+                          top: "2px",
+                          bottom: "2px",
+                          width: "2px",
+                          marginLeft: "-1px",
+                          background: "rgba(255,255,255,0.32)",
+                        }}
+                      />
+                      <div
+                        style={{
+                          position: "absolute",
+                          top: "2px",
+                          width: "10px",
+                          height: "10px",
+                          borderRadius: "5px",
+                          left: `${pct}%`,
+                          marginLeft: "-5px",
+                          background: rec ? "#f59e0b" : "#38bdf8",
+                          transition: "left 80ms linear",
+                        }}
+                      />
+                    </div>
+                    <span style={{ fontSize: "10px", opacity: 0.6 }}>R</span>
+                  </div>
+                );
+              })()}
               <div>
                 Pose: Yaw {st?.pose.yaw_deg.toFixed(1) ?? "0.0"}°
                 {!(cfg.horizon_lock ?? true) && (
@@ -883,22 +1043,59 @@ function Content() {
             <div style={{ fontWeight: 600 }}>
               {mpPatched
                 ? "Patched MagicPodsCore Active"
+                : mpOverwritten
+                ? "MagicPods Update Overwrote Patch"
                 : mpInstalled
                 ? "Stock MagicPodsCore Detected"
                 : "Standalone Mode"}
             </div>
             <div style={{ opacity: 0.85 }}>
               {mpPatched
-                ? "Shared L2CAP head tracking, ANC, battery, and ear detection are active together."
+                ? mpAutoSwitchPatched
+                  ? "Shared L2CAP head tracking, seamless Apple/Linux auto-switch, ANC, battery, and ear detection are active together."
+                  : "Shared L2CAP head tracking is active. Click Update below to also enable seamless Apple/Linux auto-switching."
+                : mpOverwritten
+                ? "A MagicPods update replaced magicpodscore with stock. Click Re-apply below to restore Head Tracking and seamless Auto-Switch."
                 : mpInstalled
-                ? "Static Spatial works now. For shared Head Tracking with MagicPods, install the patched magicpodscore binary via scripts/install-magicpods-patch.sh or the GitHub Release."
-                : "MagicPodsDecky is not installed. SpatialPods can connect directly to AirPods over L2CAP."}
+                ? "Static Spatial works now. Install patched MagicPodsCore below for shared Head Tracking and seamless Apple/Linux auto-switching."
+                : "MagicPods is not installed. SpatialPods can connect directly to AirPods over L2CAP."}
             </div>
-            {resp?.magicpods_env?.stock_backup_present && (
-              <div style={{ opacity: 0.7 }}>Stock backup detected (magicpodscore.stock.bak).</div>
+            {mpEnv?.stock_backup_present && (
+              <div style={{ opacity: 0.7 }}>Stock backup preserved (.orig / .stock.bak).</div>
             )}
+            {mpMsg && <div style={{ opacity: 0.9, marginTop: "2px" }}>{mpMsg}</div>}
           </div>
         </PanelSectionRow>
+        {mpInstalled && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={installingMp || enablingBluez || busy}
+              onClick={() => void handleInstallMagicPodsCore()}
+            >
+              {installingMp
+                ? "Installing Patched MagicPodsCore…"
+                : mpOverwritten
+                ? "Re-apply Patched MagicPodsCore"
+                : mpPatched
+                ? "Update Patched MagicPodsCore"
+                : "Install Patched MagicPodsCore"}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {!resp?.bluez?.apple_device_id_configured && resp?.runtime === "decky" && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={enablingBluez || installingMp || busy}
+              onClick={() => void handleEnableAppleDeviceId()}
+            >
+              {enablingBluez
+                ? "Configuring BlueZ (004C)…"
+                : "Enable Apple Multipoint (004C)"}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <div style={{ fontSize: "12px", opacity: 0.8, display: "flex", flexDirection: "column", gap: "3px" }}>
             <div>

@@ -133,6 +133,9 @@ pub struct PipeWireGraphParams<'a> {
     pub stage_width_deg: f32,
     pub lr_balance_db: f32,
     pub bass_boost_db: f32,
+    /// When true (background reconcile / wake recovery), only move actively playing (uncorked)
+    /// streams so paused browser tabs never wake a warm-yielded Bluetooth sink.
+    pub only_running_streams: bool,
 }
 
 impl PipeWireEngine {
@@ -272,7 +275,7 @@ impl PipeWireEngine {
             let id = self.node_id();
             if id != 0 {
                 let _ = set_default_sink_by_id(id);
-                move_active_streams_to_sink(VIRTUAL_SINK_NAME);
+                move_active_streams_to_sink_filtered(VIRTUAL_SINK_NAME, params.only_running_streams);
                 return Ok(id);
             }
             std::thread::sleep(Duration::from_millis(40));
@@ -281,7 +284,7 @@ impl PipeWireEngine {
         // Fallback lookup via pw-dump if registry callback lagged.
         if let Some(id) = find_node_id_by_name(VIRTUAL_SINK_NAME) {
             let _ = set_default_sink_by_id(id);
-            move_active_streams_to_sink(VIRTUAL_SINK_NAME);
+            move_active_streams_to_sink_filtered(VIRTUAL_SINK_NAME, params.only_running_streams);
             return Ok(id);
         }
 
@@ -678,10 +681,64 @@ pub fn set_default_sink_by_id(id: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Move all currently playing streams onto `sink_name` so switching HRTF profiles or
+/// Move currently playing streams onto `sink_name` so switching HRTF profiles or
 /// enabling spatial audio immediately takes over already-running games.
 pub fn move_active_streams_to_sink(sink_name: &str) {
+    move_active_streams_to_sink_filtered(sink_name, false);
+}
+
+/// Move sink-inputs onto `sink_name`. When `only_running` is true, skip corked/paused streams
+/// so wake recovery or background reconnects never wake a warm-yielded Bluetooth sink.
+pub fn move_active_streams_to_sink_filtered(sink_name: &str, only_running: bool) {
     let pactl = tool_bin("pactl");
+    if only_running {
+        let Ok(output) = Command::new(&pactl)
+            .args(["--format=json", "list", "sink-inputs"])
+            .output()
+        else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            return;
+        };
+        let Some(inputs) = val.as_array() else {
+            return;
+        };
+        for inp in inputs {
+            if inp.get("corked").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let props = inp.get("properties");
+            let app_name = props
+                .and_then(|p| p.get("application.name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let node_name = props
+                .and_then(|p| p.get("node.name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if app_name.contains("SpatialPods")
+                || node_name.contains("spatialpods_output")
+                || node_name.contains("SpatialPods")
+                || inp.get("client").and_then(|v| v.as_str()) == Some("-")
+            {
+                continue;
+            }
+            let Some(idx) = inp.get("index").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let _ = Command::new(&pactl)
+                .args(["move-sink-input", &idx.to_string(), sink_name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        return;
+    }
+
     let Ok(output) = Command::new(&pactl)
         .args(["list", "short", "sink-inputs"])
         .output()

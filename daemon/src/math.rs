@@ -234,6 +234,7 @@ pub struct SmartRecenterParams {
     pub enabled: bool,
     pub delay_secs: f32,
     pub glide_secs: f32,
+    pub horizon_lock: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +252,11 @@ pub struct HeadTrackerFilter {
     ang_vel_dps: f32,
     still_secs: f32,
     recentering: bool,
+    recenter_elapsed: f32,
+    settle_anchor_yaw: f32,
+    settle_anchor_pitch: f32,
+    settle_anchor_valid: bool,
+    prev_abs_offset: f32,
 
     smooth_yaw: f32,
     smooth_pitch: f32,
@@ -284,6 +290,11 @@ impl HeadTrackerFilter {
             ang_vel_dps: 0.0,
             still_secs: 0.0,
             recentering: false,
+            recenter_elapsed: 0.0,
+            settle_anchor_yaw: 0.0,
+            settle_anchor_pitch: 0.0,
+            settle_anchor_valid: false,
+            prev_abs_offset: 0.0,
             smooth_yaw: 0.0,
             smooth_pitch: 0.0,
             smooth_roll: 0.0,
@@ -302,6 +313,11 @@ impl HeadTrackerFilter {
         self.ang_vel_dps = 0.0;
         self.still_secs = 0.0;
         self.recentering = false;
+        self.recenter_elapsed = 0.0;
+        self.settle_anchor_yaw = 0.0;
+        self.settle_anchor_pitch = 0.0;
+        self.settle_anchor_valid = false;
+        self.prev_abs_offset = 0.0;
         self.smooth_yaw = 0.0;
         self.smooth_pitch = 0.0;
         self.smooth_roll = 0.0;
@@ -324,12 +340,19 @@ impl HeadTrackerFilter {
         self.recentering
     }
 
-    /// Update velocity-gated stillness dwell detector using TRUE head angular speed (`head_vel_dps`),
-    /// independent of neutral glide. Returns `Some(tau_secs)` when neutral should glide toward the
-    /// current head pose, or `None` when neutral should stay locked.
-    fn compute_smart_recenter_tau(
+    /// Smart Auto-Recenter controller:
+    /// - Uses a ±10° spatial heading cluster so natural reading micro-movements / nods don't
+    ///   hard-reset dwell time, while deliberate head turns outside the cluster lock neutral immediately.
+    /// - Angle-adaptive dwell delay: patient for small monitor scans (4°–18°), responsive for
+    ///   large chair/monitor pivots (>55°).
+    /// - Return-to-center snap-cancel: actively turning back toward original neutral cancels a glide.
+    /// - Smoothstep ease-in ramp + 28°/s velocity cap so even 120° recenters glide smoothly.
+    ///
+    /// Returns `Some(alpha)` (slerp/blend fraction for this step), or `None` when locked.
+    fn compute_smart_recenter_alpha(
         &mut self,
         rel_yaw: f32,
+        rel_pitch: f32,
         head_vel_dps: f32,
         dt_secs: f32,
         params: SmartRecenterParams,
@@ -337,39 +360,122 @@ impl HeadTrackerFilter {
         if !params.enabled || dt_secs <= 0.0 {
             self.still_secs = 0.0;
             self.recentering = false;
+            self.recenter_elapsed = 0.0;
+            self.settle_anchor_valid = false;
             return None;
         }
+
+        let eff_pitch = if params.horizon_lock { 0.0 } else { rel_pitch * 0.7 };
+        let abs_offset = rel_yaw.hypot(eff_pitch);
+        let offset_vel = if dt_secs > 0.0 {
+            (abs_offset - self.prev_abs_offset) / dt_secs
+        } else {
+            0.0
+        };
+        self.prev_abs_offset = abs_offset;
 
         let vel_alpha = 1.0 - (-dt_secs / 0.08).exp();
         self.ang_vel_dps += (head_vel_dps - self.ang_vel_dps) * vel_alpha;
 
-        // Moving head actively -> immediately lock neutral so quick glances never drag the stage.
-        if self.ang_vel_dps >= 12.0 {
-            self.still_secs = 0.0;
+        // Return-to-center snap-cancel: if mid-glide and user actively turns back toward center,
+        // stop dragging neutral immediately so the original screen stays anchored.
+        if self.recentering && offset_vel < -16.0 && self.ang_vel_dps >= 14.0 {
             self.recentering = false;
+            self.recenter_elapsed = 0.0;
+            self.still_secs = 0.0;
+            self.settle_anchor_valid = false;
             return None;
         }
 
-        // Head is held steady (< 8°/s) -> accumulate dwell time.
-        if self.ang_vel_dps < 8.0 {
-            self.still_secs = (self.still_secs + dt_secs).min(60.0);
+        // Spatial heading cluster (±10° cone): allows natural reading micro-movements and nods
+        // around a new monitor/posture without resetting dwell time.
+        const CLUSTER_RADIUS_DEG: f32 = 10.0;
+        let in_cluster = if self.settle_anchor_valid {
+            let dy = wrap_deg(rel_yaw - self.settle_anchor_yaw);
+            let dp = eff_pitch - self.settle_anchor_pitch;
+            dy.hypot(dp) <= CLUSTER_RADIUS_DEG
+        } else {
+            false
+        };
+
+        if !in_cluster {
+            // Left the heading cluster -> reset anchor & dwell timer.
+            self.settle_anchor_yaw = rel_yaw;
+            self.settle_anchor_pitch = eff_pitch;
+            self.settle_anchor_valid = true;
+            self.still_secs = 0.0;
+            self.recentering = false;
+            self.recenter_elapsed = 0.0;
+        } else {
+            // Gently follow the centroid of natural micro-movements inside the cone.
+            let anchor_alpha = 1.0 - (-dt_secs / 1.2).exp();
+            self.settle_anchor_yaw = wrap_deg(
+                self.settle_anchor_yaw + wrap_deg(rel_yaw - self.settle_anchor_yaw) * anchor_alpha,
+            );
+            self.settle_anchor_pitch += (eff_pitch - self.settle_anchor_pitch) * anchor_alpha;
+
+            if self.ang_vel_dps < 9.0 {
+                self.still_secs = (self.still_secs + dt_secs).min(60.0);
+            } else if self.ang_vel_dps < 22.0 {
+                // Minor reading scan or nod inside the cluster -> hold steady rather than reset.
+                self.still_secs = (self.still_secs + dt_secs * 0.25).min(60.0);
+            } else {
+                // Fast head whip -> pause & decay dwell softly, pause active glide.
+                self.still_secs = (self.still_secs - dt_secs * 1.5).max(0.0);
+                self.recentering = false;
+                self.recenter_elapsed = 0.0;
+                return None;
+            }
         }
 
-        let abs_yaw = rel_yaw.abs();
-        let delay = params.delay_secs.clamp(0.5, 15.0);
+        // Hard lock during fast deliberate head turns so quick glances never drag the stage.
+        if self.ang_vel_dps >= 24.0 {
+            self.recentering = false;
+            self.recenter_elapsed = 0.0;
+            return None;
+        }
+
+        let base_delay = params.delay_secs.clamp(0.5, 15.0);
         let glide = params.glide_secs.clamp(0.5, 20.0);
+
+        // Angle-adaptive dwell delay:
+        // - Small gaze offsets (4°..18°): more patient (1.35x) so scanning a wide monitor stays locked.
+        // - Moderate shifts (18°..55°): standard base_delay.
+        // - Large chair/monitor turns (>55°): snappier (down to 0.65x, floor 1.2s) once settled.
+        let eff_delay = if abs_offset < 18.0 {
+            base_delay * 1.35
+        } else if abs_offset > 55.0 {
+            let t = ((abs_offset - 55.0) / 45.0).clamp(0.0, 1.0);
+            (base_delay * (1.0 - 0.35 * t)).max(1.2)
+        } else {
+            base_delay
+        };
 
         // Hysteresis: begin glide once settled > 4° away, and finish smoothly down to < 0.5°
         let engage_thresh = if self.recentering { 0.5 } else { 4.0 };
-        if abs_yaw > engage_thresh && self.still_secs >= delay {
+        if abs_offset > engage_thresh && self.still_secs >= eff_delay {
             self.recentering = true;
-            Some(glide)
-        } else if abs_yaw <= engage_thresh && self.still_secs >= 1.5 {
+            self.recenter_elapsed = (self.recenter_elapsed + dt_secs).min(10.0);
+            // Smoothstep ease-in over 0.8s so the stage starts moving imperceptibly.
+            let r = (self.recenter_elapsed / 0.8).clamp(0.0, 1.0);
+            let ease = r * r * (3.0 - 2.0 * r);
+            let base_alpha = (1.0 - (-dt_secs / glide).exp()) * ease.max(0.05);
+            // Cap angular glide speed to <= 28°/s so even a 120° chair pivot feels silky.
+            let max_step_deg = 28.0 * dt_secs;
+            let cap_alpha = if abs_offset > 0.01 {
+                (max_step_deg / abs_offset).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            Some(base_alpha.min(cap_alpha))
+        } else if abs_offset <= engage_thresh && self.still_secs >= 1.5 && self.ang_vel_dps < 8.0 {
             // Subtle MEMS gyro micro-drift trim near center (imperceptible)
             self.recentering = false;
-            Some(30.0)
+            self.recenter_elapsed = 0.0;
+            Some(1.0 - (-dt_secs / 30.0).exp())
         } else {
             self.recentering = false;
+            self.recenter_elapsed = 0.0;
             None
         }
     }
@@ -421,13 +527,19 @@ impl HeadTrackerFilter {
         if q_rel.w < 0.0 {
             q_rel = q_rel.negate();
         }
-        let (rel_yaw_raw, _, _) = airpods_quat_to_ypr_deg(q_rel);
+        let (rel_yaw_raw, rel_pitch_raw, _) = airpods_quat_to_ypr_deg(q_rel);
 
-        if let Some(tau) =
-            self.compute_smart_recenter_tau(rel_yaw_raw, head_vel_dps, dt_secs, recenter)
-        {
-            let alpha = 1.0 - (-dt_secs / tau).exp();
+        if let Some(alpha) = self.compute_smart_recenter_alpha(
+            rel_yaw_raw,
+            rel_pitch_raw,
+            head_vel_dps,
+            dt_secs,
+            recenter,
+        ) {
             self.neutral_quat = self.neutral_quat.slerp(q, alpha);
+            // Keep settle anchor in sync with neutral glide so the cluster follows recentering cleanly.
+            self.settle_anchor_yaw = wrap_deg(self.settle_anchor_yaw * (1.0 - alpha));
+            self.settle_anchor_pitch *= 1.0 - alpha;
             q_rel = q.mul(self.neutral_quat.conjugate()).normalize();
             if q_rel.w < 0.0 {
                 q_rel = q_rel.negate();
@@ -467,13 +579,19 @@ impl HeadTrackerFilter {
             self.initialized = true;
         } else {
             let cur_rel_yaw = wrap_deg(raw_yaw - self.neutral_yaw);
-            if let Some(tau) =
-                self.compute_smart_recenter_tau(cur_rel_yaw, head_vel_dps, dt_secs, recenter)
-            {
-                let alpha = 1.0 - (-dt_secs / tau).exp();
+            let cur_rel_pitch = raw_pitch - self.neutral_pitch;
+            if let Some(alpha) = self.compute_smart_recenter_alpha(
+                cur_rel_yaw,
+                cur_rel_pitch,
+                head_vel_dps,
+                dt_secs,
+                recenter,
+            ) {
                 self.neutral_yaw += wrap_deg(raw_yaw - self.neutral_yaw) * alpha;
-                self.neutral_pitch += wrap_deg(raw_pitch - self.neutral_pitch) * alpha;
-                self.neutral_roll += wrap_deg(raw_roll - self.neutral_roll) * alpha;
+                self.neutral_pitch += (raw_pitch - self.neutral_pitch) * alpha;
+                self.neutral_roll += (raw_roll - self.neutral_roll) * alpha;
+                self.settle_anchor_yaw = wrap_deg(self.settle_anchor_yaw * (1.0 - alpha));
+                self.settle_anchor_pitch *= 1.0 - alpha;
             }
         }
 
@@ -559,6 +677,7 @@ mod tests {
             enabled: true,
             delay_secs: 3.0,
             glide_secs: 2.0,
+            horizon_lock: true,
         };
         let mut f = HeadTrackerFilter::new();
         f.update(0.0, 0.0, 0.0, 0.02, params);
@@ -586,11 +705,56 @@ mod tests {
     }
 
     #[test]
+    fn smart_recenter_tolerates_reading_micro_movements_in_cluster() {
+        let params = SmartRecenterParams {
+            enabled: true,
+            delay_secs: 2.5,
+            glide_secs: 2.0,
+            horizon_lock: true,
+        };
+        let mut f = HeadTrackerFilter::new();
+        f.update(0.0, 0.0, 0.0, 0.02, params);
+
+        // Turn chair +65° to a second monitor and gently scan text (±3.5° oscillation)
+        let mut y = 0.0;
+        for step in 0..600 {
+            let t = step as f32 * 0.02;
+            let raw = 65.0 + 3.5 * (t * 2.0).sin();
+            let (ny, _, _, _) = f.update(raw, 0.0, 0.0, 0.02, params);
+            y = ny;
+        }
+        assert!(
+            y.abs() < 5.0,
+            "reading micro-scans inside ±10° cluster should still settle & recenter, got {y}"
+        );
+    }
+
+    #[test]
+    fn smart_recenter_reclining_pitch_when_horizon_unlocked() {
+        let params = SmartRecenterParams {
+            enabled: true,
+            delay_secs: 2.0,
+            glide_secs: 2.0,
+            horizon_lock: false,
+        };
+        let mut f = HeadTrackerFilter::new();
+        f.update(0.0, 0.0, 0.0, 0.02, params);
+
+        let mut p = 0.0;
+        for _ in 0..500 {
+            let (_, np, _, _) = f.update(0.0, 22.0, 0.0, 0.02, params);
+            p = np;
+        }
+        assert!(p.abs() < 2.5, "reclining pitch should recenter when horizon_lock=false, got {p}");
+    }
+
+    #[test]
     fn tilted_earbud_world_yaw_produces_pure_yaw() {
         let disabled = SmartRecenterParams {
             enabled: false,
             delay_secs: 3.0,
             glide_secs: 4.0,
+            horizon_lock: true,
         };
         // Earbud sitting tilted 40° in ear canal at neutral
         let q_neutral = Quat::new(0.85, 0.35, 0.15, -0.36).normalize();

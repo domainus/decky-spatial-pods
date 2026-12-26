@@ -30,21 +30,28 @@ cp "$ROOT_DIR/millennium/backend/main.lua" "$PLUGIN_DEST/backend/main.lua"
 cp "$ROOT_DIR/millennium/dist/index.js" "$PLUGIN_DEST/.millennium/Dist/index.js"
 
 echo "==> Installing SpatialPods bridge app into $APP_DIR"
-mkdir -p "$APP_DIR/bin" "$APP_DIR/millennium"
+mkdir -p "$APP_DIR/bin" "$APP_DIR/millennium" "$APP_DIR/scripts"
 cp "$ROOT_DIR/main.py" "$ROOT_DIR/package.json" "$ROOT_DIR/LICENSE" "$ROOT_DIR/README.md" "$APP_DIR/"
 cp "$ROOT_DIR/millennium/daemon.py" "$APP_DIR/millennium/daemon.py"
-chmod +x "$APP_DIR/millennium/daemon.py"
+cp "$ROOT_DIR/scripts/recenter.sh" "$APP_DIR/scripts/recenter.sh"
+chmod +x "$APP_DIR/millennium/daemon.py" "$APP_DIR/scripts/recenter.sh"
 install -m 755 "$ROOT_DIR/bin/spatialpods-daemon" "$APP_DIR/bin/spatialpods-daemon"
 if [ -e "$APP_DIR/assets" ]; then
   rm -r -- "$APP_DIR/assets"
 fi
 cp -r "$ROOT_DIR/assets" "$APP_DIR/assets"
 
-echo "==> Installing systemd user service spatialpods-millennium.service"
+echo "==> Installing systemd user service spatialpods.service (with spatialpods-millennium.service alias)"
 mkdir -p "$SYSTEMD_USER_DIR"
-cat > "$SYSTEMD_USER_DIR/spatialpods-millennium.service" <<EOF
+OLD_UNIT="$SYSTEMD_USER_DIR/spatialpods-millennium.service"
+if [ -f "$OLD_UNIT" ] && [ ! -L "$OLD_UNIT" ]; then
+  systemctl --user disable --now spatialpods-millennium.service 2>/dev/null || true
+  rm -- "$OLD_UNIT"
+fi
+
+cat > "$SYSTEMD_USER_DIR/spatialpods.service" <<EOF
 [Unit]
-Description=SpatialPods Local RPC Bridge & PipeWire Spatial Audio Daemon (Millennium)
+Description=SpatialPods PipeWire 7.1 SOFA Spatial Audio & Head-Tracking Service
 After=pipewire.service wireplumber.service
 
 [Service]
@@ -56,11 +63,12 @@ RestartSec=3
 
 [Install]
 WantedBy=default.target
+Alias=spatialpods-millennium.service
 EOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now spatialpods-millennium.service
-systemctl --user restart spatialpods-millennium.service
+systemctl --user enable --now spatialpods.service
+systemctl --user restart spatialpods.service
 
 if [ -f "$MILLENNIUM_CFG" ]; then
   echo "==> Enabling spatial-pods in $MILLENNIUM_CFG"

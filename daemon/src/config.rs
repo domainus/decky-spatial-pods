@@ -87,7 +87,7 @@ impl Default for DaemonConfig {
             invert_pitch: false,
             imu_source: ImuSourceMode::Auto,
             opentrack_port: 4242,
-            auto_activate_on_airpods: false,
+            auto_activate_on_airpods: true,
             pause_on_ear_remove: true,
             target_sink: None,
         }

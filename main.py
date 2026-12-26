@@ -18,6 +18,7 @@ from typing import Any, Dict, Optional, Tuple
 import decky
 
 GITHUB_REPO = "domainus/decky-spatial-pods"
+MAGICPODS_CORE_REPO = "domainus/MagicPodsCore"
 UPDATE_USER_AGENT = "OpenAI File Downloader, XaiImageApiFetch/1.0"
 UPDATE_CACHE_TTL_SECS = 3600
 
@@ -27,6 +28,27 @@ PER_DEVICE_KEYS = {
     "stage_width_deg",
     "lr_balance_db",
     "bass_boost_db",
+}
+
+ACOUSTIC_PRESETS: Dict[str, Dict[str, Any]] = {
+    "gaming": {
+        "hrtf_profile": "ku100_thk",
+        "room_ambience": 0.0,
+        "stage_width_deg": 45.0,
+        "bass_boost_db": 0.0,
+    },
+    "cinema": {
+        "hrtf_profile": "sadie_h20",
+        "room_ambience": 0.15,
+        "stage_width_deg": 40.0,
+        "bass_boost_db": 1.0,
+    },
+    "music": {
+        "hrtf_profile": "ircam_listen_1002",
+        "room_ambience": 0.0,
+        "stage_width_deg": 36.0,
+        "bass_boost_db": 2.0,
+    },
 }
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -49,7 +71,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "invert_pitch": False,
     "imu_source": "auto",
     "opentrack_port": 4242,
-    "auto_activate_on_airpods": False,
+    "auto_activate_on_airpods": True,
     "pause_on_ear_remove": True,
     "target_sink": None,
 }
@@ -73,6 +95,7 @@ class Plugin:
         self._active_device_name: Optional[str] = None
         self._event_task: Optional[asyncio.Task] = None
         self._update_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._mp_bin_cache: Optional[Tuple[str, int, int, bool, bool]] = None
 
     def _resolve_deck_user(self) -> tuple[int, int, str]:
         user_name = getattr(decky, "DECKY_USER", None) or "deck"
@@ -269,26 +292,324 @@ class Plugin:
             "config_path": str(conf_path),
         }
 
+    def _inspect_magicpods_binary(self, core_bin: Path) -> Tuple[bool, bool]:
+        """Inspect magicpodscore on disk for patched Head Tracking + Auto-Switch markers (stat-cached)."""
+        if not core_bin.is_file():
+            return (False, False)
+        try:
+            st = core_bin.stat()
+            key = (str(core_bin), st.st_mtime_ns, st.st_size)
+            if self._mp_bin_cache is not None and self._mp_bin_cache[:3] == key:
+                return (self._mp_bin_cache[3], self._mp_bin_cache[4])
+            data = core_bin.read_bytes()
+            ht_patched = b"magicpods-imu.sock" in data
+            as_patched = (b"autoSwitch" in data) and (b"OwnsConnection" in data)
+            self._mp_bin_cache = (*key, ht_patched, as_patched)
+            return (ht_patched, as_patched)
+        except OSError:
+            return (False, False)
+
     def _check_magicpods_env(self) -> Dict[str, Any]:
         _, _, home_dir = self._resolve_deck_user()
         home = Path(home_dir)
         decky_dir = home / "homebrew" / "plugins" / "MagicPodsDecky"
         steam_dir = home / ".local" / "share" / "Steam" / "steamapps" / "common" / "MagicPods"
+        flatpak_steam_dir = (
+            home
+            / ".var"
+            / "app"
+            / "com.valvesoftware.Steam"
+            / ".local"
+            / "share"
+            / "Steam"
+            / "steamapps"
+            / "common"
+            / "MagicPods"
+        )
         core_bin = (
             decky_dir / "bin" / "magicpodscore"
             if (decky_dir / "bin" / "magicpodscore").is_file()
             else steam_dir / "bin" / "modules" / "magicpodscore"
+            if (steam_dir / "bin" / "modules" / "magicpodscore").is_file()
+            else flatpak_steam_dir / "bin" / "modules" / "magicpodscore"
         )
         stock_bak = (
             (home / "magicpodscore.stock.bak").exists()
             or (decky_dir / "bin" / "magicpodscore.stock.bak").exists()
+            or (decky_dir / "bin" / "magicpodscore.orig").exists()
             or (steam_dir / "bin" / "modules" / "magicpodscore.orig").exists()
             or (steam_dir / "bin" / "modules" / "magicpodscore.stock.bak").exists()
+            or (flatpak_steam_dir / "bin" / "modules" / "magicpodscore.orig").exists()
         )
+        core_present = core_bin.is_file()
+        ht_patched, as_patched = self._inspect_magicpods_binary(core_bin)
         return {
-            "plugin_installed": decky_dir.is_dir() or steam_dir.is_dir(),
-            "core_binary_present": core_bin.is_file(),
+            "plugin_installed": decky_dir.is_dir() or steam_dir.is_dir() or flatpak_steam_dir.is_dir(),
+            "core_binary_present": core_present,
             "stock_backup_present": stock_bak,
+            "head_tracking_patched": ht_patched,
+            "auto_switch_patched": as_patched,
+            "patch_overwritten": bool(core_present and stock_bak and not ht_patched),
+            "core_path": str(core_bin) if core_present else None,
+        }
+
+    def _enable_magicpods_auto_switch_config(self, home: Path, uid: int, gid: int) -> int:
+        cfg_path = home / ".config" / "magicpods" / "config.toml"
+        if not cfg_path.is_file():
+            return 0
+        lines = cfg_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        mac_re = re.compile(r"^\[([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})\]\s*$")
+        defaults = {
+            "auto_switch": "true",
+            "auto_switch_require_in_ear": "false",
+            "auto_switch_pause_on_takeover": "true",
+            "auto_switch_release_on_idle": "0",
+        }
+        out = []
+        i = 0
+        updated = 0
+        while i < len(lines):
+            line = lines[i]
+            if not mac_re.match(line):
+                out.append(line)
+                i += 1
+                continue
+            out.append(line)
+            i += 1
+            sec_lines = []
+            while i < len(lines) and not lines[i].lstrip().startswith("["):
+                sec_lines.append(lines[i])
+                i += 1
+            seen = set()
+            new_sec = []
+            for sl in sec_lines:
+                km = re.match(r"^\s*([A-Za-z0-9_]+)\s*=", sl)
+                if km and km.group(1) in defaults:
+                    k = km.group(1)
+                    seen.add(k)
+                    new_sec.append(f"{k} = true\n" if k == "auto_switch" else sl)
+                else:
+                    new_sec.append(sl)
+            insert_at = len(new_sec)
+            while insert_at > 0 and new_sec[insert_at - 1].strip() == "":
+                insert_at -= 1
+            additions = [f"{k} = {v}\n" for k, v in defaults.items() if k not in seen]
+            if additions:
+                new_sec[insert_at:insert_at] = additions
+            out.extend(new_sec)
+            updated += 1
+        if updated > 0:
+            cfg_path.write_text("".join(out), encoding="utf-8")
+            if os.geteuid() == 0 and uid != 0:
+                try:
+                    os.chown(cfg_path, uid, gid)
+                except OSError:
+                    pass
+        return updated
+
+    def _install_magicpods_core_sync(self) -> Dict[str, Any]:
+        uid, gid, home_dir = self._resolve_deck_user()
+        home = Path(home_dir)
+        candidates = [
+            ("decky", home / "homebrew" / "plugins" / "MagicPodsDecky" / "bin" / "magicpodscore"),
+            (
+                "steam",
+                home
+                / ".local"
+                / "share"
+                / "Steam"
+                / "steamapps"
+                / "common"
+                / "MagicPods"
+                / "bin"
+                / "modules"
+                / "magicpodscore",
+            ),
+            (
+                "flatpak_steam",
+                home
+                / ".var"
+                / "app"
+                / "com.valvesoftware.Steam"
+                / ".local"
+                / "share"
+                / "Steam"
+                / "steamapps"
+                / "common"
+                / "MagicPods"
+                / "bin"
+                / "modules"
+                / "magicpodscore",
+            ),
+        ]
+        targets = [(kind, p) for kind, p in candidates if p.is_file() or p.parent.is_dir()]
+        if not targets:
+            return {
+                "ok": False,
+                "error": "No MagicPods installation found. Install MagicPods (Decky Store or Steam) first.",
+            }
+
+        raw = self._http_get_bytes(
+            f"https://api.github.com/repos/{MAGICPODS_CORE_REPO}/releases/latest",
+            timeout=12.0,
+        )
+        release = json.loads(raw.decode("utf-8"))
+        tag = str(release.get("tag_name") or "").strip() or "latest"
+        assets = release.get("assets") or []
+
+        bin_url = None
+        sha_url = None
+        for asset in assets:
+            name = str(asset.get("name") or "")
+            dl = str(asset.get("browser_download_url") or "")
+            if name == "magicpodscore" and dl:
+                bin_url = dl
+            elif name == "magicpodscore.sha256" and dl:
+                sha_url = dl
+
+        if not bin_url:
+            return {
+                "ok": False,
+                "error": f"Release {tag} on {MAGICPODS_CORE_REPO} does not contain magicpodscore yet.",
+            }
+
+        bin_bytes = self._http_get_bytes(bin_url, timeout=90.0)
+        if sha_url:
+            sha_text = self._http_get_bytes(sha_url, timeout=15.0).decode("utf-8", errors="replace").strip()
+            expected_sha = sha_text.split()[0].lower() if sha_text else ""
+            if expected_sha:
+                actual_sha = hashlib.sha256(bin_bytes).hexdigest().lower()
+                if actual_sha != expected_sha:
+                    return {
+                        "ok": False,
+                        "error": "SHA-256 verification failed for downloaded magicpodscore.",
+                    }
+
+        installed_kinds = []
+        needs_decky_restart = False
+        needs_steam_restart = False
+        for kind, dest in targets:
+            orig_bak = dest.with_name(dest.name + ".orig")
+            stock_bak = dest.with_name(dest.name + ".stock.bak")
+            if dest.is_file() and not orig_bak.exists() and not stock_bak.exists():
+                shutil.copy2(dest, orig_bak)
+                if os.geteuid() == 0 and uid != 0:
+                    try:
+                        os.chown(orig_bak, uid, gid)
+                    except OSError:
+                        pass
+
+            staged = dest.with_name(dest.name + ".new")
+            staged.write_bytes(bin_bytes)
+            staged.chmod(0o755)
+            if os.geteuid() == 0 and uid != 0:
+                try:
+                    os.chown(staged, uid, gid)
+                except OSError:
+                    pass
+            # Atomic rename replaces running ELF safely without ETXTBSY.
+            staged.replace(dest)
+            installed_kinds.append(kind)
+            if kind == "decky":
+                needs_decky_restart = True
+            else:
+                needs_steam_restart = True
+
+        self._enable_magicpods_auto_switch_config(home, uid, gid)
+
+        if needs_steam_restart:
+            subprocess.Popen(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "systemctl --user restart app-app.magicpods@autostart.service 2>/dev/null || pkill -x magicpodscore 2>/dev/null || true",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+        if needs_decky_restart:
+            if os.geteuid() == 0:
+                subprocess.Popen(
+                    ["/bin/sh", "-c", "sleep 1 && systemctl restart plugin_loader.service"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            else:
+                subprocess.Popen(
+                    ["/bin/sh", "-c", "pkill -x magicpodscore 2>/dev/null || true"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+
+        bluez = self._check_bluez_device_id()
+        hint = f"Installed patched MagicPodsCore ({tag}) and enabled auto-switch."
+        if needs_decky_restart and os.geteuid() == 0:
+            hint += " Decky is reloading to start the new binary."
+        if not bluez.get("apple_device_id_configured"):
+            hint += " Enable Apple DeviceID (004C) for 2-device multipoint."
+        return {
+            "ok": True,
+            "tag_name": tag,
+            "targets": installed_kinds,
+            "message": hint,
+        }
+
+    def _enable_apple_device_id_sync(self) -> Dict[str, Any]:
+        if os.geteuid() != 0:
+            return {
+                "ok": False,
+                "error": "Requires root privileges. Run install.sh from Konsole to configure /etc/bluetooth/main.conf.",
+            }
+        conf_path = Path("/etc/bluetooth/main.conf")
+        if not conf_path.is_file():
+            return {"ok": False, "error": f"{conf_path} not found"}
+
+        if self._check_bluez_device_id().get("apple_device_id_configured"):
+            return {"ok": True, "message": "Apple DeviceID (004C) is already configured."}
+
+        bak_path = Path("/etc/bluetooth/main.conf.bak-pre-deviceid")
+        if not bak_path.exists():
+            shutil.copy2(conf_path, bak_path)
+
+        lines = conf_path.read_text(encoding="utf-8", errors="ignore").splitlines(keepends=True)
+        target = "DeviceID = bluetooth:004C:0000:0000\n"
+        out = []
+        in_general = False
+        replaced = False
+        has_general = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                if in_general and not replaced:
+                    out.append(target)
+                    replaced = True
+                in_general = stripped == "[General]"
+                if in_general:
+                    has_general = True
+                out.append(line)
+                continue
+            if in_general and re.match(r"^[#;\s]*DeviceID\s*=", line):
+                if not replaced:
+                    out.append(target)
+                    replaced = True
+                continue
+            out.append(line)
+        if in_general and not replaced:
+            out.append(target)
+        if not has_general:
+            out.insert(0, "[General]\n" + target + "\n")
+        conf_path.write_text("".join(out), encoding="utf-8")
+
+        subprocess.run(["systemctl", "restart", "bluetooth.service"], check=False)
+        time.sleep(1.0)
+        subprocess.run(["bluetoothctl", "power", "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return {
+            "ok": True,
+            "message": "Configured Apple DeviceID (004C) and restarted Bluetooth. Forget and re-pair your AirPods once.",
         }
 
     async def _daemon_event_loop(self) -> None:
@@ -531,7 +852,7 @@ class Plugin:
                     [
                         "/bin/sh",
                         "-c",
-                        "sleep 1 && systemctl --user restart spatialpods-millennium.service",
+                        "sleep 1 && (systemctl --user restart spatialpods.service 2>/dev/null || systemctl --user restart spatialpods-millennium.service)",
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -680,7 +1001,7 @@ class Plugin:
         self._save_settings()
         cfg = self._effective_config()
         try:
-            resp = self._send_ipc({"cmd": "set_config", "config": cfg})
+            resp = self._send_ipc({"cmd": "set_config", "config": cfg}, timeout=6.0)
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         return self._decorate(resp)
@@ -694,7 +1015,7 @@ class Plugin:
 
     async def set_codec(self, profile: str) -> Dict[str, Any]:
         try:
-            resp = self._send_ipc({"cmd": "set_codec", "profile": str(profile)})
+            resp = self._send_ipc({"cmd": "set_codec", "profile": str(profile)}, timeout=8.0)
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         return self._decorate(resp)
@@ -716,6 +1037,12 @@ class Plugin:
             }
         )
 
+    async def apply_preset(self, preset_id: str) -> Dict[str, Any]:
+        preset = ACOUSTIC_PRESETS.get(str(preset_id).strip().lower())
+        if not preset:
+            return self._decorate({"ok": False, "error": f"Unknown preset: {preset_id}"})
+        return await self.set_config(dict(preset))
+
     async def set_use_per_device(self, enabled: bool) -> Dict[str, Any]:
         self._state["use_per_device"] = bool(enabled)
         if enabled and self._active_device_mac:
@@ -726,7 +1053,9 @@ class Plugin:
             )
         self._save_settings()
         try:
-            resp = self._send_ipc({"cmd": "set_config", "config": self._effective_config()})
+            resp = self._send_ipc(
+                {"cmd": "set_config", "config": self._effective_config()}, timeout=6.0
+            )
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         return self._decorate(resp)
@@ -841,6 +1170,20 @@ class Plugin:
             return res
         except Exception as exc:
             return {"ok": False, "error": f"Update failed: {exc}"}
+
+    async def install_magicpods_core(self) -> Dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(self._install_magicpods_core_sync)
+            return res
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to install MagicPodsCore: {exc}"}
+
+    async def enable_apple_device_id(self) -> Dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(self._enable_apple_device_id_sync)
+            return res
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to configure BlueZ DeviceID: {exc}"}
 
     async def restart_daemon(self) -> Dict[str, Any]:
         self._stop_daemon()
