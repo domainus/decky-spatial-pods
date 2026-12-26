@@ -44,6 +44,14 @@ int sp_pw_update_balance(
     float gain_r
 );
 
+/*
+ * Updates low-shelf bass EQ gain (dB) live on eqLowL/eqLowR without restarting the filter-chain.
+ */
+int sp_pw_update_eq_low(
+    SpPwBridge* bridge,
+    float low_db
+);
+
 #ifdef __cplusplus
 }
 #endif

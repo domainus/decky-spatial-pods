@@ -53,7 +53,9 @@ pub struct DeckImuHandle {
 
 impl DeckImuHandle {
     pub fn new() -> Arc<Self> {
-        let available = is_steam_deck_hardware() || find_deck_motion_device().is_some();
+        let available = is_steam_deck_hardware()
+            || find_deck_hidraw_device().is_some()
+            || find_deck_motion_device().is_some();
         Arc::new(Self {
             available: AtomicBool::new(available),
             latest: RwLock::new(None),
@@ -206,13 +208,72 @@ impl MahonyAhrs {
     }
 }
 
-/// Spawn passive reader for Steam Deck's built-in `hid-steam` Motion Sensors evdev node.
+/// Parse a 64-byte Steam Deck HID input report (`ID_CONTROLLER_DECK_STATE = 0x09` at byte 2).
+/// Matches upstream Linux `drivers/hid/hid-steam.c` `steam_deck_imu_mappings`:
+///   accel: X=+le16[24..26], Z=-le16[26..28], Y=+le16[28..30] (16384 counts/g)
+///   gyro:  X=+le16[30..32], Z=-le16[32..34], Y=+le16[34..36] (16 counts/(deg/s))
+pub fn parse_deck_hid_report(buf: &[u8]) -> Option<([f32; 3], [f32; 3])> {
+    // Some hidraw descriptors prepend a 0x00 report ID byte; handle both 64-byte and 65-byte frames.
+    let data = if buf.len() >= 64 && buf[0] == 0x01 && buf[2] == 0x09 {
+        buf
+    } else if buf.len() >= 65 && buf[1] == 0x01 && buf[3] == 0x09 {
+        &buf[1..]
+    } else {
+        return None;
+    };
+
+    let le16 = |off: usize| -> f32 { i16::from_le_bytes([data[off], data[off + 1]]) as f32 };
+    let accel_g = [
+        le16(24) / 16384.0,
+        le16(28) / 16384.0,
+        -le16(26) / 16384.0,
+    ];
+    let gyro_rad = [
+        (le16(30) / 16.0).to_radians(),
+        (le16(34) / 16.0).to_radians(),
+        (-le16(32) / 16.0).to_radians(),
+    ];
+    Some((accel_g, gyro_rad))
+}
+
+/// Find the passive `/dev/hidraw*` node for Valve's Steam Deck controller (VID 0x28DE, PID 0x1205).
+/// Unlike `evdev` (which `hid-steam` silences while Steam Game Mode holds the controller),
+/// `/dev/hidraw*` supports multiple passive readers simultaneously in Game Mode.
+fn find_deck_hidraw_device() -> Option<(PathBuf, File)> {
+    let entries = std::fs::read_dir("/sys/class/hidraw").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(fname) = name.to_str() else { continue };
+        let uevent_path = entry.path().join("device/uevent");
+        let Ok(uevent) = std::fs::read_to_string(&uevent_path) else {
+            continue;
+        };
+        let u_upper = uevent.to_ascii_uppercase();
+        if !(u_upper.contains("000028DE:00001205") || u_upper.contains("28DE:00001205")) {
+            continue;
+        }
+        let dev_path = PathBuf::from("/dev").join(fname);
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&dev_path)
+        else {
+            continue;
+        };
+        return Some((dev_path, file));
+    }
+    None
+}
+
+/// Spawn passive reader for Steam Deck's built-in IMU (prefers `/dev/hidraw*` for Game Mode
+/// compatibility, falling back to `hid-steam` `"Steam Deck Motion Sensors"` evdev node).
 /// Only actively reads while `enabled_flag` is true (zero CPU overhead when disabled or on desktop).
 pub fn spawn_deck_imu_reader(handle: Arc<DeckImuHandle>, enabled_flag: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("spatialpods-deck-imu".to_string())
         .spawn(move || {
             let mut raw_buf = [0u8; std::mem::size_of::<InputEvent>() * 32];
+            let mut hid_buf = [0u8; 128];
             loop {
                 if !enabled_flag.load(Ordering::Relaxed) {
                     if let Ok(mut g) = handle.latest.write() {
@@ -220,6 +281,46 @@ pub fn spawn_deck_imu_reader(handle: Arc<DeckImuHandle>, enabled_flag: Arc<Atomi
                     }
                     std::thread::sleep(Duration::from_millis(250));
                     continue;
+                }
+
+                // Preferred: passive hidraw (works in SteamOS Game Mode while Steam owns the controller)
+                if let Some((_path, mut file)) = find_deck_hidraw_device() {
+                    handle.available.store(true, Ordering::Relaxed);
+                    let mut ahrs = MahonyAhrs::new();
+                    let mut last_ts = Instant::now();
+                    let mut idle_ticks = 0u32;
+
+                    loop {
+                        if !enabled_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match file.read(&mut hid_buf) {
+                            Ok(n) if n >= 64 => {
+                                if let Some((accel_g, gyro_rad)) =
+                                    parse_deck_hid_report(&hid_buf[..n])
+                                {
+                                    let now = Instant::now();
+                                    let dt = now.duration_since(last_ts).as_secs_f32();
+                                    last_ts = now;
+                                    idle_ticks = 0;
+                                    let q = ahrs.update(accel_g, gyro_rad, dt);
+                                    if let Ok(mut g) = handle.latest.write() {
+                                        *g = Some((q, now));
+                                    }
+                                }
+                            }
+                            Ok(_) => std::thread::sleep(Duration::from_millis(4)),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                idle_ticks += 1;
+                                // If this hidraw interface emits no deck state reports after 1.5s, fall through to evdev.
+                                if idle_ticks > 375 && handle.latest_quat().is_none() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(4));
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
 
                 let Some((_path, mut file, accel_res, gyro_res)) = find_deck_motion_device() else {
@@ -312,6 +413,20 @@ pub fn fuse_airpods_with_deck(
 mod tests {
     use super::*;
     use crate::math::{HeadTrackerFilter, SmartRecenterParams};
+
+    #[test]
+    fn parses_steam_deck_hid_report_and_integrates_yaw() {
+        let mut pkt = [0u8; 64];
+        pkt[0] = 0x01;
+        pkt[2] = 0x09; // ID_CONTROLLER_DECK_STATE
+        // +1g along +Y (held upright) -> bytes 28..30
+        pkt[28..30].copy_from_slice(&16384i16.to_le_bytes());
+        // +90 deg/s yaw around +Y -> bytes 34..36 (90 * 16 = 1440)
+        pkt[34..36].copy_from_slice(&1440i16.to_le_bytes());
+        let (accel, gyro) = parse_deck_hid_report(&pkt).expect("should parse deck HID packet");
+        assert!((accel[1] - 1.0).abs() < 1e-4);
+        assert!((gyro[1].to_degrees() - 90.0).abs() < 0.1);
+    }
 
     #[test]
     fn handheld_fusion_cancels_chair_turn_and_tracks_head_turn() {

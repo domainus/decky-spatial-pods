@@ -376,3 +376,44 @@ int sp_pw_update_balance(
     pw_thread_loop_unlock(b->loop);
     return res;
 }
+
+int sp_pw_update_eq_low(
+    SpPwBridge* b,
+    float low_db
+) {
+    if (!b || !b->loop || !atomic_load(&b->connected)) {
+        return -ENOTCONN;
+    }
+
+    pw_thread_loop_lock(b->loop);
+    if (!b->target_node) {
+        pw_thread_loop_unlock(b->loop);
+        return -ENOENT;
+    }
+
+    uint8_t buffer[256];
+    struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    struct spa_pod_frame obj_frame;
+    struct spa_pod_frame struct_frame;
+
+    spa_pod_builder_push_object(
+        &builder,
+        &obj_frame,
+        SPA_TYPE_OBJECT_Props,
+        SPA_PARAM_Props
+    );
+    spa_pod_builder_prop(&builder, SPA_PROP_params, 0);
+    spa_pod_builder_push_struct(&builder, &struct_frame);
+
+    spa_pod_builder_string(&builder, "eqLowL:Gain");
+    spa_pod_builder_float(&builder, low_db);
+    spa_pod_builder_string(&builder, "eqLowR:Gain");
+    spa_pod_builder_float(&builder, low_db);
+
+    spa_pod_builder_pop(&builder, &struct_frame);
+    const struct spa_pod* pod = spa_pod_builder_pop(&builder, &obj_frame);
+
+    int res = pw_node_set_param(b->target_node, SPA_PARAM_Props, 0, pod);
+    pw_thread_loop_unlock(b->loop);
+    return res;
+}

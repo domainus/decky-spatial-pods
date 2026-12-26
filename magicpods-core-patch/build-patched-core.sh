@@ -15,12 +15,12 @@ cleanup() {
 trap cleanup EXIT
 
 CONTAINER_TOOL=""
-if command -v podman >/dev/null 2>&1; then
-  CONTAINER_TOOL="podman"
-elif command -v docker >/dev/null 2>&1; then
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   CONTAINER_TOOL="docker"
+elif command -v podman >/dev/null 2>&1; then
+  CONTAINER_TOOL="podman"
 else
-  echo "podman or docker is required to build patched MagicPodsCore" >&2
+  echo "docker or podman is required to build patched MagicPodsCore" >&2
   exit 1
 fi
 
@@ -35,7 +35,18 @@ sed -i 's/RUN cmake --build \.\//RUN cmake --build .\/ -j$(nproc)/' "$WORK_DIR/M
 
 echo "==> Building SteamOS-compatible magicpodscore via $CONTAINER_TOOL"
 mkdir -p "$OUT_DIR"
-"$CONTAINER_TOOL" build --output type=local,dest="$OUT_DIR" "$WORK_DIR/MagicPodsCore"
+if [ "$CONTAINER_TOOL" = "docker" ]; then
+  DOCKER_BUILDKIT=1 docker build --output type=local,dest="$OUT_DIR" "$WORK_DIR/MagicPodsCore"
+elif podman build --help 2>&1 | grep -q -- '--output'; then
+  podman build --output type=local,dest="$OUT_DIR" "$WORK_DIR/MagicPodsCore"
+else
+  IMG_TAG="spatialpods-magicpodscore-export:tmp"
+  podman build -t "$IMG_TAG" "$WORK_DIR/MagicPodsCore"
+  CID="$(podman create "$IMG_TAG" /magicpodscore)"
+  podman cp "$CID:/magicpodscore" "$OUT_DIR/magicpodscore"
+  podman rm "$CID" >/dev/null
+  podman rmi "$IMG_TAG" >/dev/null || true
+fi
 chmod +x "$OUT_DIR/magicpodscore"
 if command -v patchelf >/dev/null 2>&1; then
   patchelf --set-rpath '$ORIGIN/lib' "$OUT_DIR/magicpodscore"

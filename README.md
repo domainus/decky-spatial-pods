@@ -19,8 +19,17 @@
 - **Auto-Bypass & Bluetooth Codec Toggle:**
   - **Auto-Bypass When Disconnected / Earbuds Removed:** Cleanly restores TV/speaker output when AirPods disconnect or leave your ears, and resumes your spatial mode automatically on reconnect.
   - **One-Tap Codec Switching:** Displays active Bluetooth A2DP codec and latency hint (`SBC-XQ` vs `AAC`) with one-tap switching right inside SpatialPods.
-- **Per-Game Profiles & Live Acoustic Tuning:** Remember settings per Steam App ID, plus click-free live **Room Ambience**, **Stage Width (`25°–55°`)**, and **L/R Balance (`±3 dB`)** sliders.
-- **Bundled + Custom SOFA HRTFs:** Ships with **Reference Neutral (Neumann KU100)**, **Cinema Room (SADIE II H20)**, **Natural Balanced (IRCAM LISTEN)**, and **Neutral Studio (MIT KEMAR)**, plus automatic discovery of custom `.sofa` files in `~/.config/spatialpods/hrtf/`.
+- **Per-Game & Per-Headset Profiles + Live Acoustic Tuning:** Remember settings per Steam App ID and separate acoustic tuning per Bluetooth headset, plus click-free live **Room Ambience**, **Stage Width (`25°–55°`)**, **L/R Balance (`±3 dB`)**, **Bass Warmth (`-3` to `+6 dB`)**, and a built-in **7.1 Speaker Test Sweep**.
+- **Bundled + In-QAM Custom SOFA HRTFs:** Ships with **Reference Neutral (Neumann KU100)**, **Cinema Room (SADIE II H20)**, **Natural Balanced (IRCAM LISTEN)**, and **Neutral Studio (MIT KEMAR)**, plus an in-QAM **Import Custom `.sofa` Profile** file picker (`~/.config/spatialpods/hrtf/`).
+
+## Quick Install (Decky Loader)
+
+1. In Decky Loader settings, enable **Developer Mode**.
+2. Choose **Install Plugin from URL** and paste:
+   ```text
+   https://github.com/domainus/decky-spatial-pods/releases/latest/download/SpatialPods-Decky.zip
+   ```
+3. *(Optional for shared Head Tracking + ANC with MagicPods)* Download `magicpodscore-headtracking-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/domainus/decky-spatial-pods/releases/latest) and install it with `./scripts/install-magicpods-patch.sh ./magicpodscore` (automatically backs up stock `magicpodscore`).
 
 ## Architecture
 

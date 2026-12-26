@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import pwd
+import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -9,6 +11,14 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import decky
+
+PER_DEVICE_KEYS = {
+    "hrtf_profile",
+    "room_ambience",
+    "stage_width_deg",
+    "lr_balance_db",
+    "bass_boost_db",
+}
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "mode": "off",
@@ -21,6 +31,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "speaker_radius": 2.5,
     "stage_width_deg": 40.0,
     "lr_balance_db": 0.0,
+    "bass_boost_db": 0.0,
     "room_ambience": 0.10,
     "horizon_lock": True,
     "handheld_screen_lock": True,
@@ -43,10 +54,14 @@ class Plugin:
         self._socket_path = self._resolve_runtime_dir() / "spatialpods.sock"
         self._state: Dict[str, Any] = {
             "global": dict(DEFAULT_CONFIG),
+            "per_device": {},
+            "use_per_device": True,
             "per_game": {},
             "use_per_game": False,
         }
         self._active_app_id: Optional[str] = None
+        self._active_device_mac: Optional[str] = None
+        self._active_device_name: Optional[str] = None
         self._event_task: Optional[asyncio.Task] = None
 
     def _resolve_deck_user(self) -> tuple[int, int, str]:
@@ -71,6 +86,8 @@ class Plugin:
                 merged_global = dict(DEFAULT_CONFIG)
                 merged_global.update(data.get("global", {}))
                 self._state["global"] = merged_global
+                self._state["per_device"] = data.get("per_device", {})
+                self._state["use_per_device"] = bool(data.get("use_per_device", True))
                 self._state["per_game"] = data.get("per_game", {})
                 self._state["use_per_game"] = bool(data.get("use_per_game", False))
         except Exception as exc:
@@ -89,12 +106,39 @@ class Plugin:
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(self._state.get("global", {}))
         if (
+            self._state.get("use_per_device", True)
+            and self._active_device_mac
+            and self._active_device_mac in self._state.get("per_device", {})
+        ):
+            cfg.update(self._state["per_device"][self._active_device_mac])
+        if (
             self._state.get("use_per_game")
             and self._active_app_id
             and self._active_app_id in self._state.get("per_game", {})
         ):
             cfg.update(self._state["per_game"][self._active_app_id])
         return cfg
+
+    def _custom_hrtf_dir(self) -> Path:
+        _, _, home_dir = self._resolve_deck_user()
+        return Path(home_dir) / ".config" / "spatialpods" / "hrtf"
+
+    def _sync_active_device_from_status(self, resp: Dict[str, Any]) -> Dict[str, Any]:
+        dev = (resp.get("status") or {}).get("active_device") or {}
+        mac = str(dev.get("address") or "").strip().upper() if dev.get("connected") else ""
+        new_mac = mac if mac else None
+        new_name = str(dev.get("name") or "") if new_mac else None
+        changed = new_mac != self._active_device_mac
+        self._active_device_mac = new_mac
+        self._active_device_name = new_name
+
+        if changed and new_mac and self._state.get("use_per_device", True):
+            if new_mac in self._state.get("per_device", {}):
+                try:
+                    return self._send_ipc({"cmd": "set_config", "config": self._effective_config()})
+                except Exception:
+                    pass
+        return resp
 
     def _find_daemon_bin(self) -> Optional[Path]:
         candidates = [
@@ -279,6 +323,9 @@ class Plugin:
         return {"ok": False, "error": last_err}
 
     def _decorate(self, resp: Dict[str, Any]) -> Dict[str, Any]:
+        resp["use_per_device"] = self._state.get("use_per_device", True)
+        resp["active_device_mac"] = self._active_device_mac
+        resp["active_device_name"] = self._active_device_name
         resp["use_per_game"] = self._state.get("use_per_game", False)
         resp["active_app_id"] = self._active_app_id
         resp["has_game_override"] = bool(
@@ -309,6 +356,23 @@ class Plugin:
             self._event_task = None
         self._stop_daemon()
 
+    async def _uninstall(self) -> None:
+        await self._unload()
+        runtime_dir = self._resolve_runtime_dir()
+        for fname in (
+            "spatialpods.sock",
+            "spatialpods-daemon.pid",
+            "spatialpods-filter-chain.conf",
+            "spatialpods-test-71.wav",
+            "magicpods-imu.sock",
+        ):
+            p = runtime_dir / fname
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
     # --- Frontend RPC methods ---
 
     def _daemon_reachable(self) -> bool:
@@ -325,6 +389,8 @@ class Plugin:
 
         try:
             resp = self._send_ipc({"cmd": "get_status"})
+            if resp.get("ok"):
+                resp = self._sync_active_device_from_status(resp)
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         return self._decorate(resp)
@@ -342,7 +408,19 @@ class Plugin:
             entry = per_game.setdefault(self._active_app_id, {})
             entry.update(partial)
         else:
-            self._state["global"].update(partial)
+            if self._state.get("use_per_device", True) and self._active_device_mac:
+                dev_patch = {k: v for k, v in partial.items() if k in PER_DEVICE_KEYS}
+                global_patch = {k: v for k, v in partial.items() if k not in PER_DEVICE_KEYS}
+                if dev_patch:
+                    per_dev = self._state.setdefault("per_device", {})
+                    dev_entry = per_dev.setdefault(self._active_device_mac, {})
+                    dev_entry.update(dev_patch)
+                if global_patch:
+                    self._state["global"].update(global_patch)
+                # Also keep global acoustic fallback in sync when no device-specific baseline existed
+                self._state["global"].update(dev_patch)
+            else:
+                self._state["global"].update(partial)
 
         self._save_settings()
         cfg = self._effective_config()
@@ -365,6 +443,70 @@ class Plugin:
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         return self._decorate(resp)
+
+    async def test_sweep(self) -> Dict[str, Any]:
+        try:
+            resp = self._send_ipc({"cmd": "test_sweep"})
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        return self._decorate(resp)
+
+    async def set_use_per_device(self, enabled: bool) -> Dict[str, Any]:
+        self._state["use_per_device"] = bool(enabled)
+        if enabled and self._active_device_mac:
+            per_dev = self._state.setdefault("per_device", {})
+            per_dev.setdefault(
+                self._active_device_mac,
+                {k: self._state["global"][k] for k in PER_DEVICE_KEYS if k in self._state["global"]},
+            )
+        self._save_settings()
+        try:
+            resp = self._send_ipc({"cmd": "set_config", "config": self._effective_config()})
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        return self._decorate(resp)
+
+    async def import_sofa(self, source_path: str) -> Dict[str, Any]:
+        src = Path(source_path)
+        if not src.is_file() or src.suffix.lower() != ".sofa":
+            return self._decorate({"ok": False, "error": "Selected file is not a valid .sofa file"})
+        try:
+            header = src.read_bytes()[:8]
+            if header != b"\x89HDF\r\n\x1a\n":
+                return self._decorate({"ok": False, "error": "Invalid SOFA file (missing HDF5 header)"})
+        except OSError as exc:
+            return self._decorate({"ok": False, "error": f"Could not read .sofa file: {exc}"})
+
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", src.stem).strip("_") or "custom_hrtf"
+        dst_dir = self._custom_hrtf_dir()
+        uid, gid, _ = self._resolve_deck_user()
+        try:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst = dst_dir / f"{stem}.sofa"
+            shutil.copy2(src, dst)
+            if os.geteuid() == 0 and uid != 0:
+                os.chown(dst_dir, uid, gid)
+                os.chown(dst, uid, gid)
+        except OSError as exc:
+            return self._decorate({"ok": False, "error": f"Failed to import .sofa profile: {exc}"})
+
+        return await self.set_config({"hrtf_profile": stem})
+
+    async def delete_custom_sofa(self, profile_id: str) -> Dict[str, Any]:
+        clean_id = re.sub(r"[^A-Za-z0-9_-]+", "", str(profile_id))
+        if not clean_id:
+            return self._decorate({"ok": False, "error": "Invalid custom profile ID"})
+        target = self._custom_hrtf_dir() / f"{clean_id}.sofa"
+        if not target.is_file():
+            return self._decorate({"ok": False, "error": "Custom profile not found"})
+        try:
+            target.unlink()
+        except OSError as exc:
+            return self._decorate({"ok": False, "error": f"Failed to remove custom profile: {exc}"})
+
+        if self._effective_config().get("hrtf_profile") == clean_id:
+            return await self.set_config({"hrtf_profile": "sadie_h20"})
+        return await self.get_status()
 
     async def set_active_app(self, app_id: Optional[str]) -> Dict[str, Any]:
         new_id = str(app_id) if app_id else None

@@ -9,7 +9,14 @@ import {
   ToggleField,
   staticClasses,
 } from "@decky/ui";
-import { addEventListener, callable, definePlugin, removeEventListener, toaster } from "@decky/api";
+import {
+  addEventListener,
+  callable,
+  definePlugin,
+  openFilePicker,
+  removeEventListener,
+  toaster,
+} from "@decky/api";
 import { FaHeadphones } from "react-icons/fa";
 
 type SpatialMode = "off" | "static" | "head_tracked";
@@ -28,6 +35,7 @@ interface DaemonConfig {
   speaker_radius: number;
   stage_width_deg: number;
   lr_balance_db: number;
+  bass_boost_db: number;
   room_ambience: number;
   horizon_lock: boolean;
   handheld_screen_lock: boolean;
@@ -98,6 +106,9 @@ interface StatusResponse {
   ok: boolean;
   status?: DaemonStatus;
   error?: string;
+  use_per_device?: boolean;
+  active_device_mac?: string | null;
+  active_device_name?: string | null;
   use_per_game?: boolean;
   active_app_id?: string | null;
   bluez?: {
@@ -121,6 +132,10 @@ const getStatusRpc = callable<[], StatusResponse>("get_status");
 const setConfigRpc = callable<[Partial<DaemonConfig>], StatusResponse>("set_config");
 const recenterRpc = callable<[], StatusResponse>("recenter");
 const setCodecRpc = callable<[string], StatusResponse>("set_codec");
+const testSweepRpc = callable<[], StatusResponse>("test_sweep");
+const setUsePerDeviceRpc = callable<[boolean], StatusResponse>("set_use_per_device");
+const importSofaRpc = callable<[string], StatusResponse>("import_sofa");
+const deleteCustomSofaRpc = callable<[string], StatusResponse>("delete_custom_sofa");
 const setActiveAppRpc = callable<[string | null], StatusResponse>("set_active_app");
 const setUsePerGameRpc = callable<[boolean], StatusResponse>("set_use_per_game");
 const restartDaemonRpc = callable<[], StatusResponse>("restart_daemon");
@@ -253,10 +268,63 @@ function Content() {
     }
   }, []);
 
+  const runSpeakerTest = useCallback(async () => {
+    setBusy(true);
+    try {
+      const next = await testSweepRpc();
+      setResp(next);
+      if (next.ok) {
+        try {
+          toaster.toast({
+            title: "SpatialPods",
+            body: "Playing 7.1 speaker sweep (FL → FC → FR → SR → RR → RL → SL)",
+            duration: 3000,
+          });
+        } catch {
+          // Ignore toast failures outside overlay.
+        }
+      }
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const handleImportSofa = useCallback(async () => {
+    try {
+      const picked = await openFilePicker(
+        0 as never,
+        "/home/deck",
+        true,
+        false,
+        undefined,
+        ["sofa"]
+      );
+      const filePath = picked?.realpath || picked?.path;
+      if (!filePath) return;
+      setBusy(true);
+      try {
+        const next = await importSofaRpc(filePath);
+        setResp(next);
+        if (next.ok) {
+          toaster.toast({
+            title: "SpatialPods",
+            body: "Imported custom .sofa HRTF profile",
+            duration: 2000,
+          });
+        }
+      } finally {
+        setBusy(false);
+      }
+    } catch {
+      // User cancelled file picker.
+    }
+  }, []);
+
   const st = resp?.status;
   const cfg = st?.config;
   const dev = st?.active_device;
   const mode: SpatialMode = cfg?.mode ?? "off";
+  const selectedProfile = (st?.profiles ?? []).find((p) => p.id === cfg?.hrtf_profile);
 
   const profileOptions = (st?.profiles ?? []).map((p) => ({
     data: p.id,
@@ -408,7 +476,49 @@ function Content() {
                 onChange={(val) => updateSliderConfig({ lr_balance_db: val })}
               />
             </PanelSectionRow>
+            <PanelSectionRow>
+              <SliderField
+                label="Bass Warmth"
+                description="Live low-shelf warmth EQ (compensates ear-tip seal)"
+                value={Number((cfg.bass_boost_db ?? 0).toFixed(1))}
+                min={-3.0}
+                max={6.0}
+                step={0.5}
+                showValue
+                valueSuffix=" dB"
+                onChange={(val) => updateSliderConfig({ bass_boost_db: val })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                disabled={busy || !st?.pipewire_active}
+                onClick={() => void runSpeakerTest()}
+              >
+                Test 7.1 Speakers (Sweep)
+              </ButtonItem>
+            </PanelSectionRow>
           </>
+        )}
+
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={busy} onClick={() => void handleImportSofa()}>
+            Import Custom .sofa Profile…
+          </ButtonItem>
+        </PanelSectionRow>
+
+        {selectedProfile && !selectedProfile.builtin && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={busy}
+              onClick={() =>
+                void deleteCustomSofaRpc(selectedProfile.id).then((next) => setResp(next))
+              }
+            >
+              Remove Custom Profile ({selectedProfile.name})
+            </ButtonItem>
+          </PanelSectionRow>
         )}
 
         {cfg && (
@@ -435,6 +545,21 @@ function Content() {
             </PanelSectionRow>
           </>
         )}
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Per-Headset Tuning"
+            description={
+              resp?.active_device_name
+                ? `Remembering HRTF, width, balance & warmth for ${resp.active_device_name}`
+                : "Save separate acoustic tuning per Bluetooth headset"
+            }
+            checked={resp?.use_per_device ?? true}
+            onChange={(checked) =>
+              void setUsePerDeviceRpc(checked).then((next) => setResp(next))
+            }
+          />
+        </PanelSectionRow>
 
         <PanelSectionRow>
           <ToggleField

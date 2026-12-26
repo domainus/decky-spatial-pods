@@ -34,6 +34,7 @@ extern "C" {
         gain_l: c_float,
         gain_r: c_float,
     ) -> c_int;
+    fn sp_pw_update_eq_low(bridge: *mut SpPwBridge, low_db: c_float) -> c_int;
 }
 
 pub const VIRTUAL_SINK_NAME: &str = "spatialpods_virtual_71";
@@ -92,6 +93,15 @@ impl PwParamClient {
             Err(rc)
         }
     }
+
+    pub fn update_eq_low(&self, low_db: f32) -> Result<(), i32> {
+        let rc = unsafe { sp_pw_update_eq_low(self.ptr, low_db) };
+        if rc >= 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
 }
 
 impl Drop for PwParamClient {
@@ -110,6 +120,7 @@ pub struct PipeWireEngine {
     active_target_sink: Option<String>,
     active_ambience_pct: i32,
     active_balance_tenth_db: i32,
+    active_bass_tenth_db: i32,
     previous_default_sink: Option<String>,
     conf_path: PathBuf,
 }
@@ -126,6 +137,7 @@ impl PipeWireEngine {
             active_target_sink: None,
             active_ambience_pct: -1,
             active_balance_tenth_db: i32::MIN,
+            active_bass_tenth_db: i32::MIN,
             previous_default_sink: None,
             conf_path,
         }
@@ -159,10 +171,12 @@ impl PipeWireEngine {
         room_ambience: f32,
         stage_width_deg: f32,
         lr_balance_db: f32,
+        bass_boost_db: f32,
     ) -> Result<u32, String> {
         let desired_target = target_sink.map(|s| s.to_string());
         let ambience_pct = (room_ambience.clamp(0.0, 1.0) * 100.0).round() as i32;
         let balance_tenth_db = (lr_balance_db.clamp(-3.0, 3.0) * 10.0).round() as i32;
+        let bass_tenth_db = (bass_boost_db.clamp(-3.0, 6.0) * 10.0).round() as i32;
         let same_graph = self.is_active()
             && self.active_sofa.as_deref() == Some(sofa_path)
             && self.active_target_sink == desired_target;
@@ -177,6 +191,12 @@ impl PipeWireEngine {
                 let (gl, gr) = compute_lr_gains(sofa_path, lr_balance_db);
                 let _ = self.update_balance(gl, gr);
                 self.active_balance_tenth_db = balance_tenth_db;
+            }
+            if self.active_bass_tenth_db != bass_tenth_db {
+                let cal = calibration_for_sofa(sofa_path);
+                let low_db = cal.low_shelf_db + bass_boost_db.clamp(-3.0, 6.0);
+                let _ = self.update_eq_low(low_db);
+                self.active_bass_tenth_db = bass_tenth_db;
             }
             return Ok(self.node_id());
         }
@@ -204,6 +224,7 @@ impl PipeWireEngine {
             room_ambience,
             stage_width_deg,
             lr_balance_db,
+            bass_boost_db,
         );
         std::fs::write(&self.conf_path, conf)
             .map_err(|e| format!("failed to write filter-chain config: {e}"))?;
@@ -238,6 +259,7 @@ impl PipeWireEngine {
         self.active_target_sink = desired_target;
         self.active_ambience_pct = ambience_pct;
         self.active_balance_tenth_db = balance_tenth_db;
+        self.active_bass_tenth_db = bass_tenth_db;
 
         if self.bridge.is_none() || !self.bridge.as_ref().unwrap().is_connected() {
             self.bridge = PwParamClient::connect(VIRTUAL_SINK_NAME);
@@ -304,6 +326,18 @@ impl PipeWireEngine {
             .map_err(|rc| format!("pw_node_set_param balance failed: {rc}"))
     }
 
+    pub fn update_eq_low(&mut self, low_db: f32) -> Result<(), String> {
+        let Some(bridge) = self.bridge.as_ref() else {
+            return Err("PipeWire bridge not connected".to_string());
+        };
+        if bridge.node_id() == 0 {
+            return Err("SpatialPods virtual sink node not registered".to_string());
+        }
+        bridge
+            .update_eq_low(low_db)
+            .map_err(|rc| format!("pw_node_set_param eq_low failed: {rc}"))
+    }
+
     pub fn stop(&mut self) {
         self.stop_process_only();
         // Wait briefly for the prior virtual sink to disappear so bridge.node_id() tracks the new node.
@@ -326,6 +360,7 @@ impl PipeWireEngine {
         self.active_sofa = None;
         self.active_ambience_pct = -1;
         self.active_balance_tenth_db = i32::MIN;
+        self.active_bass_tenth_db = i32::MIN;
     }
 
     fn stop_process_only(&mut self) {
@@ -428,9 +463,11 @@ pub fn build_filter_chain_conf(
     room_ambience: f32,
     stage_width_deg: f32,
     lr_balance_db: f32,
+    bass_boost_db: f32,
 ) -> String {
     let sofa = escape_spa_string(&sofa_path.to_string_lossy());
     let cal = calibration_for_sofa(sofa_path);
+    let low_shelf_total = cal.low_shelf_db + bass_boost_db.clamp(-3.0, 6.0);
     let (gain_l, gain_r) = compute_lr_gains(sofa_path, lr_balance_db);
     let speakers = speakers_for_stage_width(stage_width_deg);
     let r = radius.clamp(0.5, 10.0);
@@ -552,7 +589,7 @@ context.modules = [
 "#,
         l_gain = gain_l,
         r_gain = gain_r,
-        low_db = cal.low_shelf_db,
+        low_db = low_shelf_total,
         mid_db = cal.mid_cut_db,
         high_db = cal.high_cut_db,
     )
@@ -756,9 +793,149 @@ pub fn set_bluetooth_codec(mac: Option<&str>, profile: &str) -> Result<(), Strin
     }
 }
 
+/// Build an 8-channel 48 kHz 16-bit PCM WAV sweeping FL -> FC -> FR -> SR -> RR -> RL -> SL.
+/// Channel order matches standard 7.1 PipeWire layout: [FL, FR, FC, LFE, RL, RR, SL, SR].
+pub fn build_test_sweep_71_wav() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 48_000;
+    const CHANNELS: u16 = 8;
+    const STEP_FRAMES: usize = 26_400; // 0.55s per speaker
+    // Order: Front-Left, Center, Front-Right, Side-Right, Rear-Right, Rear-Left, Side-Left
+    const SEQUENCE: [(usize, f32); 7] = [
+        (0, 440.0), // FL (A4)
+        (2, 554.37), // FC (C#5 - brighter center chime)
+        (1, 440.0), // FR (A4)
+        (7, 392.0), // SR (G4)
+        (5, 349.23), // RR (F4)
+        (4, 349.23), // RL (F4)
+        (6, 392.0), // SL (G4)
+    ];
+
+    let total_frames = STEP_FRAMES * SEQUENCE.len();
+    let data_bytes = (total_frames * CHANNELS as usize * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+
+    // RIFF WAVE header
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&CHANNELS.to_le_bytes());
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    let byte_rate = SAMPLE_RATE * CHANNELS as u32 * 2;
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    let block_align = CHANNELS * 2;
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let fade_frames = 2400usize; // 50ms soft attack/decay
+    let active_frames = STEP_FRAMES - 4800; // 100ms pause between speakers
+
+    for &(ch_idx, freq) in &SEQUENCE {
+        for frame in 0..STEP_FRAMES {
+            let env = if frame >= active_frames {
+                0.0
+            } else if frame < fade_frames {
+                let x = frame as f32 / fade_frames as f32;
+                0.5 * (1.0 - (std::f32::consts::PI * x).cos())
+            } else if frame > active_frames - fade_frames {
+                let x = (active_frames - frame) as f32 / fade_frames as f32;
+                0.5 * (1.0 - (std::f32::consts::PI * x).cos())
+            } else {
+                1.0
+            };
+            let t = frame as f32 / SAMPLE_RATE as f32;
+            let wave = (2.0 * std::f32::consts::PI * freq * t).sin() * 0.75
+                + (2.0 * std::f32::consts::PI * (freq * 2.0) * t).sin() * 0.25;
+            let sample = (wave * env * 0.28 * i16::MAX as f32) as i16;
+
+            for c in 0..CHANNELS as usize {
+                let v = if c == ch_idx { sample } else { 0i16 };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Play a 7.1 speaker test sweep asynchronously through `spatialpods_virtual_71`.
+pub fn spawn_speaker_test_sweep() -> Result<(), String> {
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let wav_path = PathBuf::from(runtime).join("spatialpods-test-71.wav");
+    let wav = build_test_sweep_71_wav();
+    std::fs::write(&wav_path, wav)
+        .map_err(|e| format!("failed to write 7.1 test sweep WAV: {e}"))?;
+
+    std::thread::Builder::new()
+        .name("spatialpods-sweep".to_string())
+        .spawn(move || {
+            let pw_play = tool_bin("pw-play");
+            let ok = Command::new(&pw_play)
+                .args([
+                    "--target",
+                    VIRTUAL_SINK_NAME,
+                    "--channel-map",
+                    "FL,FR,FC,LFE,RL,RR,SL,SR",
+                ])
+                .arg(&wav_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if !ok {
+                let paplay = tool_bin("paplay");
+                let _ = Command::new(&paplay)
+                    .args(["-d", VIRTUAL_SINK_NAME])
+                    .arg(&wav_path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            if wav_path.exists() {
+                let _ = std::fs::remove_file(&wav_path);
+            }
+        })
+        .map_err(|e| format!("failed to spawn speaker sweep thread: {e}"))?;
+
+    Ok(())
+}
+
 /// Kill any orphaned filter-chain pipewire processes left over from a prior crash.
 pub fn cleanup_stale_filter_chains() {
     let _ = Command::new("pkill")
         .args(["-f", "[s]patialpods-filter-chain.conf"])
         .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sweep_wav_has_valid_71_header_and_channel_isolation() {
+        let wav = build_test_sweep_71_wav();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        let channels = u16::from_le_bytes([wav[22], wav[23]]);
+        let sr = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
+        assert_eq!(channels, 8);
+        assert_eq!(sr, 48_000);
+        // Frames inside first step (FL, channel 0): channel 0 active, channels 1..7 zero
+        let mut ch0_peak = 0i32;
+        let mut ch1_peak = 0i32;
+        for frame in 5000..5200 {
+            let off = 44 + (frame * 8 * 2);
+            let ch0 = i16::from_le_bytes([wav[off], wav[off + 1]]) as i32;
+            let ch1 = i16::from_le_bytes([wav[off + 2], wav[off + 3]]) as i32;
+            ch0_peak = ch0_peak.max(ch0.abs());
+            ch1_peak = ch1_peak.max(ch1.abs());
+        }
+        assert!(ch0_peak > 1000, "expected active FL chime, got peak={ch0_peak}");
+        assert_eq!(ch1_peak, 0, "expected silent FR during FL step");
+    }
 }

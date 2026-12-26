@@ -34,7 +34,7 @@ use crate::math::{
 use crate::opentrack::run_opentrack_listener;
 use crate::pipewire::{
     cleanup_stale_filter_chains, detect_bluetooth_codec, find_bluetooth_sink_for_mac,
-    set_bluetooth_codec, PipeWireEngine,
+    set_bluetooth_codec, spawn_speaker_test_sweep, PipeWireEngine,
 };
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +44,7 @@ enum ControlRequest {
     SetConfig { config: DaemonConfig },
     Recenter,
     SetCodec { profile: String },
+    TestSweep,
     Subscribe,
     Shutdown,
 }
@@ -295,6 +296,7 @@ impl RuntimeState {
             self.config.room_ambience,
             self.config.stage_width_deg,
             self.config.lr_balance_db,
+            self.config.bass_boost_db,
         ) {
             Ok(_) => {
                 self.last_error = None;
@@ -773,6 +775,29 @@ async fn main() {
                                     },
                                 }
                             }
+                            Ok(ControlRequest::TestSweep) => {
+                                let mut guard = st.lock().await;
+                                if !guard.pw.is_active() {
+                                    ControlResponse {
+                                        ok: false,
+                                        status: Some(guard.current_status()),
+                                        error: Some("Enable Static or Head-Tracked mode before running the 7.1 speaker test".to_string()),
+                                    }
+                                } else {
+                                    match spawn_speaker_test_sweep() {
+                                        Ok(()) => ControlResponse {
+                                            ok: true,
+                                            status: Some(guard.current_status()),
+                                            error: None,
+                                        },
+                                        Err(e) => ControlResponse {
+                                            ok: false,
+                                            status: Some(guard.current_status()),
+                                            error: Some(e),
+                                        },
+                                    }
+                                }
+                            }
                             Ok(ControlRequest::Shutdown) => {
                                 if let Some(tx) = sd.lock().await.take() {
                                     let _ = tx.send(());
@@ -827,7 +852,7 @@ fn run_smoke_test(assets_dir: &PathBuf) {
     println!("Smoke testing PipeWire SOFA engine with {}", sofa.display());
     let mut pw = PipeWireEngine::new();
     let node_id = pw
-        .ensure_started(&sofa, None, 2.5, 0.35, 42.0, 0.0)
+        .ensure_started(&sofa, None, 2.5, 0.35, 42.0, 0.0, 1.5)
         .expect("failed to start PipeWire 7.1 SOFA virtual sink");
     println!("Virtual 7.1 sink active (node_id={node_id})");
 
@@ -836,8 +861,10 @@ fn run_smoke_test(assets_dir: &PathBuf) {
         .expect("failed to push live speaker rotation over libpipewire");
     pw.update_balance(1.0, 0.9)
         .expect("failed to push live L/R balance over libpipewire");
+    pw.update_eq_low(2.0)
+        .expect("failed to push live bass warmth EQ over libpipewire");
     println!(
-        "Live speaker + balance update succeeded (center speaker rotated to az={:.1}°, el={:.1}°)",
+        "Live speaker + balance + bass EQ update succeeded (center speaker rotated to az={:.1}°, el={:.1}°)",
         az[2], el[2]
     );
 
