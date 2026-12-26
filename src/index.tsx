@@ -106,6 +106,9 @@ interface StatusResponse {
   ok: boolean;
   status?: DaemonStatus;
   error?: string;
+  home_dir?: string;
+  runtime?: "millennium" | "decky";
+  plugin_version?: string;
   use_per_device?: boolean;
   active_device_mac?: string | null;
   active_device_name?: string | null;
@@ -120,6 +123,26 @@ interface StatusResponse {
     core_binary_present: boolean;
     stock_backup_present: boolean;
   };
+}
+
+interface UpdateInfo {
+  ok: boolean;
+  runtime?: string;
+  current_version?: string;
+  latest_version?: string;
+  tag_name?: string;
+  update_available?: boolean;
+  can_auto_update?: boolean;
+  release_url?: string;
+  asset_name?: string;
+  error?: string;
+}
+
+interface ApplyUpdateResult {
+  ok: boolean;
+  updated_to?: string;
+  restart_hint?: string;
+  error?: string;
 }
 
 interface RecenterEvent {
@@ -140,6 +163,8 @@ const deleteCustomSofaRpc = callable<[string], StatusResponse>("delete_custom_so
 const setActiveAppRpc = callable<[string | null], StatusResponse>("set_active_app");
 const setUsePerGameRpc = callable<[boolean], StatusResponse>("set_use_per_game");
 const restartDaemonRpc = callable<[], StatusResponse>("restart_daemon");
+const checkUpdateRpc = callable<[boolean], UpdateInfo>("check_update");
+const applyUpdateRpc = callable<[], ApplyUpdateResult>("apply_update");
 
 const MODE_OPTIONS: Array<{ data: SpatialMode; label: string }> = [
   { data: "off", label: "Off (Direct Stereo)" },
@@ -197,6 +222,10 @@ function describeCodecLatency(codecId: string | null | undefined): string {
 function Content() {
   const [resp, setResp] = useState<StatusResponse | null>(null);
   const [busy, setBusy] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
   const debounceRef = useRef<number | null>(null);
 
   const refresh = useCallback(async () => {
@@ -216,6 +245,9 @@ function Content() {
   useEffect(() => {
     const appId = getRunningAppId();
     void setActiveAppRpc(appId).finally(() => refresh());
+    void checkUpdateRpc(false)
+      .then((info) => setUpdateInfo(info))
+      .catch(() => {});
 
     const timer = window.setInterval(() => {
       void refresh();
@@ -294,7 +326,7 @@ function Content() {
     try {
       const picked = await openFilePicker(
         0 as never,
-        "/home/deck",
+        resp?.home_dir || "/home/deck",
         true,
         false,
         undefined,
@@ -318,6 +350,60 @@ function Content() {
       }
     } catch {
       // User cancelled file picker.
+    }
+  }, []);
+
+  const handleCheckUpdate = useCallback(async (force: boolean) => {
+    setCheckingUpdate(true);
+    setUpdateMsg(null);
+    try {
+      const info = await checkUpdateRpc(force);
+      setUpdateInfo(info);
+      if (!info.ok) {
+        setUpdateMsg(info.error || "Update check failed");
+      } else if (!info.update_available) {
+        setUpdateMsg(`Up to date (v${info.current_version})`);
+      }
+    } catch (err) {
+      setUpdateMsg(String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  const handleApplyUpdate = useCallback(async () => {
+    setUpdating(true);
+    setUpdateMsg("Downloading and verifying release…");
+    try {
+      const res = await applyUpdateRpc();
+      if (res.ok) {
+        const msg = res.restart_hint || `Updated to v${res.updated_to}`;
+        setUpdateMsg(msg);
+        setUpdateInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                current_version: res.updated_to ?? prev.latest_version,
+                update_available: false,
+              }
+            : prev
+        );
+        try {
+          toaster.toast({
+            title: "SpatialPods Updated",
+            body: msg,
+            duration: 4000,
+          });
+        } catch {
+          // ignore
+        }
+      } else {
+        setUpdateMsg(res.error || "Update failed");
+      }
+    } catch (err) {
+      setUpdateMsg(String(err));
+    } finally {
+      setUpdating(false);
     }
   }, []);
 
@@ -350,6 +436,48 @@ function Content() {
 
   return (
     <>
+      {updateInfo?.update_available && (
+        <PanelSection title="Update Available">
+          <PanelSectionRow>
+            <div
+              style={{
+                fontSize: "12px",
+                padding: "8px 10px",
+                borderRadius: "6px",
+                background: "rgba(56, 189, 248, 0.14)",
+                border: "1px solid rgba(56, 189, 248, 0.42)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "4px",
+              }}
+            >
+              <div style={{ fontWeight: 600 }}>
+                SpatialPods v{updateInfo.latest_version} available
+              </div>
+              <div style={{ opacity: 0.85 }}>
+                Installed: v{updateInfo.current_version}
+                {!updateInfo.can_auto_update &&
+                  ` · Waiting for ${updateInfo.asset_name} release asset`}
+              </div>
+              {updateMsg && <div style={{ opacity: 0.9 }}>{updateMsg}</div>}
+            </div>
+          </PanelSectionRow>
+          {updateInfo.can_auto_update && (
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                disabled={updating || busy}
+                onClick={() => void handleApplyUpdate()}
+              >
+                {updating
+                  ? "Updating SpatialPods…"
+                  : `Update to v${updateInfo.latest_version}`}
+              </ButtonItem>
+            </PanelSectionRow>
+          )}
+        </PanelSection>
+      )}
+
       <PanelSection title="Device & Status">
         <PanelSectionRow>
           <div style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
@@ -787,7 +915,26 @@ function Content() {
                   : "Detected (idle)"
                 : "Not present on this host"}
             </div>
+            <div>
+              Version: v{resp?.plugin_version ?? updateInfo?.current_version ?? "0.1.1"} (
+              {resp?.runtime === "millennium" ? "Millennium" : "Decky"})
+              {updateInfo?.latest_version && !updateInfo.update_available
+                ? " · Up to date"
+                : ""}
+            </div>
+            {updateMsg && !updateInfo?.update_available && (
+              <div style={{ opacity: 0.9 }}>{updateMsg}</div>
+            )}
           </div>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={checkingUpdate || updating}
+            onClick={() => void handleCheckUpdate(true)}
+          >
+            {checkingUpdate ? "Checking for Updates…" : "Check for Updates"}
+          </ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>
           <ButtonItem

@@ -71,6 +71,7 @@ struct RuntimeState {
     direct_l2cap_stop: Option<oneshot::Sender<()>>,
     direct_l2cap_mac: Option<String>,
     magicpods_ht_enabled_mac: Option<String>,
+    last_ht_enable_attempt: Instant,
     magicpods_cmd_tx: mpsc::Sender<MagicPodsCommand>,
     magicpods_rx: watch::Receiver<MagicPodsSnapshot>,
     imu_tx: mpsc::Sender<ImuSample>,
@@ -134,6 +135,7 @@ impl RuntimeState {
                     ear_status: None,
                     supports_head_tracking: false,
                     magicpods_head_tracking_api: false,
+                    magicpods_head_tracking_selected: None,
                     bluetooth_codec: codec_id,
                     bluetooth_codec_options: codec_opts,
                     source: "pipewire".to_string(),
@@ -232,7 +234,8 @@ impl RuntimeState {
                 self.pw.stop();
             }
             self.active_imu_source = "none".to_string();
-            self.pose.packets_per_sec = 0.0;
+            self.tracker.recenter();
+            self.pose = PoseTelemetry::default();
             self.last_error = None;
             return;
         }
@@ -349,6 +352,10 @@ impl RuntimeState {
             .as_ref()
             .map(|d| d.magicpods_head_tracking_api)
             .unwrap_or(false);
+        let mp_ht_selected = mp
+            .active_device
+            .as_ref()
+            .and_then(|d| d.magicpods_head_tracking_selected);
 
         let use_magicpods = match self.config.imu_source {
             ImuSourceMode::MagicPods => true,
@@ -365,7 +372,12 @@ impl RuntimeState {
         if use_magicpods {
             self.stop_direct_l2cap();
             if let Some(m) = mac {
-                if self.magicpods_ht_enabled_mac.as_deref() != Some(m) {
+                // Re-send headTracking=true if we haven't enabled this MAC yet OR MagicPodsCore
+                // explicitly reports headTracking.selected == false (e.g. after reconnect/codec switch).
+                let needs_enable = self.magicpods_ht_enabled_mac.as_deref() != Some(m)
+                    || (mp_ht_selected == Some(false)
+                        && self.last_ht_enable_attempt.elapsed() >= Duration::from_secs(2));
+                if needs_enable {
                     let _ = self.magicpods_cmd_tx.try_send(
                         MagicPodsCommand::SetHeadTracking {
                             address: m.to_string(),
@@ -373,7 +385,11 @@ impl RuntimeState {
                         },
                     );
                     self.magicpods_ht_enabled_mac = Some(m.to_string());
+                    self.last_ht_enable_attempt = Instant::now();
                 }
+            } else {
+                // Device disconnected — clear cached MAC so reconnect always re-enables head tracking.
+                self.magicpods_ht_enabled_mac = None;
             }
             self.active_imu_source = "magicpods_core".to_string();
         } else if use_direct_l2cap {
@@ -385,6 +401,8 @@ impl RuntimeState {
                     self.direct_l2cap_stop = Some(stop);
                     self.direct_l2cap_mac = Some(m.to_string());
                 }
+            } else {
+                self.stop_direct_l2cap();
             }
             self.active_imu_source = "direct_l2cap".to_string();
         } else if self.config.imu_source == ImuSourceMode::OpenTrack {
@@ -394,8 +412,65 @@ impl RuntimeState {
             // MagicPods is running without the head-tracking patch yet: listen passively on
             // magicpods-imu.sock and OpenTrack UDP without fighting MagicPodsCore for 0x1001.
             self.stop_direct_l2cap();
+            if !mp.connected || mac.is_none() {
+                self.magicpods_ht_enabled_mac = None;
+            }
             self.active_imu_source = "waiting_for_imu".to_string();
         }
+    }
+
+    /// Recover from silent IMU stalls (e.g. AirPods stopped sending DEVMOTION6 after a codec switch
+    /// or ear re-seat while MagicPodsCore still thinks headTracking.selected == true).
+    fn check_imu_health(&mut self) {
+        if self.config.mode != SpatialMode::HeadTracked || self.bypass_reason.is_some() {
+            return;
+        }
+        let mp = self.magicpods_rx.borrow().clone();
+        let Some(dev) = mp.active_device.as_ref().filter(|d| d.connected) else {
+            self.magicpods_ht_enabled_mac = None;
+            return;
+        };
+        if !mp.connected || !dev.magicpods_head_tracking_api || dev.in_ear == Some(false) {
+            return;
+        }
+        let stale = self
+            .last_imu_sample
+            .map(|t| t.elapsed() >= Duration::from_secs(5))
+            .unwrap_or(true);
+        if !stale || self.last_ht_enable_attempt.elapsed() < Duration::from_secs(8) {
+            return;
+        }
+
+        if dev.magicpods_head_tracking_selected == Some(false) {
+            let _ = self.magicpods_cmd_tx.try_send(
+                MagicPodsCommand::SetHeadTracking {
+                    address: dev.address.clone(),
+                    enabled: true,
+                },
+            );
+        } else {
+            // Pulse false -> wait 250ms -> true asynchronously so AirPods firmware cleanly
+            // processes the stop before restarting the AAP 0x17 DEVMOTION6 stream.
+            let tx = self.magicpods_cmd_tx.clone();
+            let addr = dev.address.clone();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(MagicPodsCommand::SetHeadTracking {
+                        address: addr.clone(),
+                        enabled: false,
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let _ = tx
+                    .send(MagicPodsCommand::SetHeadTracking {
+                        address: addr,
+                        enabled: true,
+                    })
+                    .await;
+            });
+        }
+        self.magicpods_ht_enabled_mac = Some(dev.address.clone());
+        self.last_ht_enable_attempt = Instant::now();
     }
 
     fn stop_head_tracking(&mut self) {
@@ -595,6 +670,7 @@ async fn main() {
         direct_l2cap_stop: None,
         direct_l2cap_mac: None,
         magicpods_ht_enabled_mac: None,
+        last_ht_enable_attempt: Instant::now() - Duration::from_secs(30),
         magicpods_cmd_tx: mp_cmd_tx,
         magicpods_rx: mp_state_rx.clone(),
         imu_tx,
@@ -666,6 +742,7 @@ async fn main() {
                     {
                         st.reconcile();
                     }
+                    st.check_imu_health();
                 }
                 changed = mp_watch.changed() => {
                     if changed.is_err() { break; }

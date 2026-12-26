@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import pwd
@@ -7,10 +8,18 @@ import shutil
 import socket
 import stat
 import subprocess
+import tempfile
+import time
+import urllib.request
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import decky
+
+GITHUB_REPO = "domainus/decky-spatial-pods"
+UPDATE_USER_AGENT = "OpenAI File Downloader, XaiImageApiFetch/1.0"
+UPDATE_CACHE_TTL_SECS = 3600
 
 PER_DEVICE_KEYS = {
     "hrtf_profile",
@@ -63,6 +72,7 @@ class Plugin:
         self._active_device_mac: Optional[str] = None
         self._active_device_name: Optional[str] = None
         self._event_task: Optional[asyncio.Task] = None
+        self._update_cache: Optional[Tuple[float, Dict[str, Any]]] = None
 
     def _resolve_deck_user(self) -> tuple[int, int, str]:
         user_name = getattr(decky, "DECKY_USER", None) or "deck"
@@ -262,14 +272,21 @@ class Plugin:
     def _check_magicpods_env(self) -> Dict[str, Any]:
         _, _, home_dir = self._resolve_deck_user()
         home = Path(home_dir)
-        plugin_dir = home / "homebrew" / "plugins" / "MagicPodsDecky"
-        core_bin = plugin_dir / "bin" / "magicpodscore"
+        decky_dir = home / "homebrew" / "plugins" / "MagicPodsDecky"
+        steam_dir = home / ".local" / "share" / "Steam" / "steamapps" / "common" / "MagicPods"
+        core_bin = (
+            decky_dir / "bin" / "magicpodscore"
+            if (decky_dir / "bin" / "magicpodscore").is_file()
+            else steam_dir / "bin" / "modules" / "magicpodscore"
+        )
         stock_bak = (
             (home / "magicpodscore.stock.bak").exists()
-            or (plugin_dir / "bin" / "magicpodscore.stock.bak").exists()
+            or (decky_dir / "bin" / "magicpodscore.stock.bak").exists()
+            or (steam_dir / "bin" / "modules" / "magicpodscore.orig").exists()
+            or (steam_dir / "bin" / "modules" / "magicpodscore.stock.bak").exists()
         )
         return {
-            "plugin_installed": plugin_dir.is_dir(),
+            "plugin_installed": decky_dir.is_dir() or steam_dir.is_dir(),
             "core_binary_present": core_bin.is_file(),
             "stock_backup_present": stock_bak,
         }
@@ -321,7 +338,232 @@ class Plugin:
             await asyncio.sleep(0.15)
         return {"ok": False, "error": last_err}
 
+    def _is_millennium(self) -> bool:
+        return os.environ.get("SPATIALPODS_RUNTIME") == "millennium"
+
+    def _current_version(self) -> str:
+        pkg = self._plugin_dir / "package.json"
+        if pkg.is_file():
+            try:
+                data = json.loads(pkg.read_text(encoding="utf-8"))
+                ver = str(data.get("version") or "").strip()
+                if ver:
+                    return ver
+            except Exception:
+                pass
+        return "0.1.1"
+
+    @staticmethod
+    def _parse_semver(version: str) -> Tuple[int, int, int]:
+        cleaned = version.strip().lstrip("vV").split("-", 1)[0]
+        parts = cleaned.split(".")
+        nums = []
+        for i in range(3):
+            try:
+                nums.append(int(parts[i]) if i < len(parts) else 0)
+            except ValueError:
+                nums.append(0)
+        return (nums[0], nums[1], nums[2])
+
+    @staticmethod
+    def _http_get_bytes(url: str, timeout: float = 20.0) -> bytes:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": UPDATE_USER_AGENT,
+                "Accept": "application/vnd.github+json, application/octet-stream, */*",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+
+    @staticmethod
+    def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+        dest_resolved = dest_dir.resolve()
+        with zipfile.ZipFile(zip_path) as zf:
+            for member in zf.infolist():
+                target = (dest_dir / member.filename).resolve()
+                if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+                    raise ValueError(f"Unsafe path in release archive: {member.filename}")
+            zf.extractall(dest_dir)
+
+    def _fetch_latest_release_info(self) -> Dict[str, Any]:
+        current = self._current_version()
+        runtime = "millennium" if self._is_millennium() else "decky"
+        wanted_asset = (
+            "SpatialPods-Millennium.zip" if self._is_millennium() else "SpatialPods-Decky.zip"
+        )
+        raw = self._http_get_bytes(
+            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest", timeout=10.0
+        )
+        release = json.loads(raw.decode("utf-8"))
+        tag = str(release.get("tag_name") or "").strip()
+        latest = tag.lstrip("vV") or current
+        assets = release.get("assets") or []
+
+        asset_url = None
+        checksums_url = None
+        for asset in assets:
+            name = str(asset.get("name") or "")
+            dl = str(asset.get("browser_download_url") or "")
+            if name == wanted_asset and dl:
+                asset_url = dl
+            elif name == "SHA256SUMS.txt" and dl:
+                checksums_url = dl
+
+        update_available = self._parse_semver(latest) > self._parse_semver(current)
+        return {
+            "ok": True,
+            "runtime": runtime,
+            "current_version": current,
+            "latest_version": latest,
+            "tag_name": tag,
+            "update_available": update_available,
+            "release_url": str(release.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases"),
+            "asset_name": wanted_asset,
+            "asset_url": asset_url,
+            "checksums_url": checksums_url,
+            "can_auto_update": bool(asset_url),
+        }
+
+    def _perform_update_sync(self, info: Dict[str, Any]) -> Dict[str, Any]:
+        asset_url = info.get("asset_url")
+        asset_name = info.get("asset_name")
+        checksums_url = info.get("checksums_url")
+        if not asset_url or not asset_name:
+            return {
+                "ok": False,
+                "error": f"Release {info.get('tag_name')} does not contain {asset_name}",
+            }
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="spatialpods-update-"))
+        try:
+            zip_path = tmp_dir / str(asset_name)
+            zip_bytes = self._http_get_bytes(str(asset_url), timeout=90.0)
+            zip_path.write_bytes(zip_bytes)
+
+            if checksums_url:
+                sums_text = self._http_get_bytes(str(checksums_url), timeout=15.0).decode(
+                    "utf-8", errors="replace"
+                )
+                expected_sha = None
+                for line in sums_text.splitlines():
+                    parts = line.strip().split()
+                    if len(parts) >= 2 and parts[-1].lstrip("*") == asset_name:
+                        expected_sha = parts[0].lower()
+                        break
+                if expected_sha:
+                    actual_sha = hashlib.sha256(zip_bytes).hexdigest().lower()
+                    if actual_sha != expected_sha:
+                        return {
+                            "ok": False,
+                            "error": f"SHA256 mismatch for {asset_name} (download aborted)",
+                        }
+
+            extract_dir = tmp_dir / "extracted"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            self._safe_extract_zip(zip_path, extract_dir)
+
+            if self._is_millennium():
+                plugin_src = extract_dir / "plugin"
+                app_src = extract_dir / "app"
+                if not plugin_src.is_dir() or not app_src.is_dir():
+                    return {
+                        "ok": False,
+                        "error": "Invalid SpatialPods-Millennium.zip layout (missing plugin/ or app/)",
+                    }
+
+                _, _, home_dir = self._resolve_deck_user()
+                home = Path(home_dir)
+                millennium_dest = Path(
+                    os.environ.get(
+                        "MILLENNIUM_PLUGINS_DIR",
+                        str(home / ".local" / "share" / "millennium" / "plugins"),
+                    )
+                ) / "spatial-pods"
+                app_dest = self._plugin_dir
+
+                millennium_dest.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(plugin_src, millennium_dest, dirs_exist_ok=True)
+
+                # Replace daemon binary via rename to avoid ETXTBSY on running executable.
+                self._stop_daemon()
+                new_bin = app_src / "bin" / "spatialpods-daemon"
+                if new_bin.is_file():
+                    (app_dest / "bin").mkdir(parents=True, exist_ok=True)
+                    staged = app_dest / "bin" / "spatialpods-daemon.new"
+                    shutil.copy2(new_bin, staged)
+                    staged.chmod(0o755)
+                    staged.replace(app_dest / "bin" / "spatialpods-daemon")
+                for rel in ("main.py", "package.json", "LICENSE", "README.md"):
+                    src_f = app_src / rel
+                    if src_f.is_file():
+                        shutil.copy2(src_f, app_dest / rel)
+                if (app_src / "millennium" / "daemon.py").is_file():
+                    (app_dest / "millennium").mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(
+                        app_src / "millennium" / "daemon.py",
+                        app_dest / "millennium" / "daemon.py",
+                    )
+                    (app_dest / "millennium" / "daemon.py").chmod(0o755)
+                if (app_src / "assets").is_dir():
+                    shutil.copytree(app_src / "assets", app_dest / "assets", dirs_exist_ok=True)
+
+                # Restart user bridge service asynchronously after HTTP response flushes.
+                subprocess.Popen(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        "sleep 1 && systemctl --user restart spatialpods-millennium.service",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return {
+                    "ok": True,
+                    "updated_to": info.get("latest_version"),
+                    "restart_hint": "Updated! Bridge restarted — reload Millennium or restart Steam to load the updated UI.",
+                }
+
+            # Decky Loader self-update path
+            decky_src = extract_dir / "SpatialPods"
+            if not decky_src.is_dir():
+                return {
+                    "ok": False,
+                    "error": "Invalid SpatialPods-Decky.zip layout (missing SpatialPods/)",
+                }
+            self._stop_daemon()
+            new_bin = decky_src / "bin" / "spatialpods-daemon"
+            if new_bin.is_file():
+                (self._plugin_dir / "bin").mkdir(parents=True, exist_ok=True)
+                staged = self._plugin_dir / "bin" / "spatialpods-daemon.new"
+                shutil.copy2(new_bin, staged)
+                staged.chmod(0o755)
+                staged.replace(self._plugin_dir / "bin" / "spatialpods-daemon")
+            for item in decky_src.iterdir():
+                if item.name == "bin":
+                    continue
+                dest = self._plugin_dir / item.name
+                if item.is_dir():
+                    shutil.copytree(item, dest, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(item, dest)
+            self._start_daemon()
+            return {
+                "ok": True,
+                "updated_to": info.get("latest_version"),
+                "restart_hint": "Updated! Reload SpatialPods or restart Decky to load the updated UI.",
+            }
+        finally:
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
     def _decorate(self, resp: Dict[str, Any]) -> Dict[str, Any]:
+        _, _, home_dir = self._resolve_deck_user()
+        resp["home_dir"] = home_dir
+        resp["runtime"] = "millennium" if self._is_millennium() else "decky"
+        resp["plugin_version"] = self._current_version()
         resp["use_per_device"] = self._state.get("use_per_device", True)
         resp["active_device_mac"] = self._active_device_mac
         resp["active_device_name"] = self._active_device_name
@@ -542,6 +784,46 @@ class Plugin:
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         return self._decorate(resp)
+
+    async def check_update(self, force: bool = False) -> Dict[str, Any]:
+        now = time.monotonic()
+        if (
+            not force
+            and self._update_cache is not None
+            and (now - self._update_cache[0]) < UPDATE_CACHE_TTL_SECS
+        ):
+            return dict(self._update_cache[1])
+        try:
+            info = await asyncio.to_thread(self._fetch_latest_release_info)
+            self._update_cache = (now, info)
+            return info
+        except Exception as exc:
+            return {
+                "ok": False,
+                "runtime": "millennium" if self._is_millennium() else "decky",
+                "current_version": self._current_version(),
+                "update_available": False,
+                "error": f"Update check failed: {exc}",
+            }
+
+    async def apply_update(self) -> Dict[str, Any]:
+        info = await self.check_update(force=True)
+        if not info.get("ok"):
+            return info
+        if not info.get("can_auto_update"):
+            return {
+                "ok": False,
+                "error": f"Latest release ({info.get('tag_name')}) does not include {info.get('asset_name')} yet.",
+            }
+        try:
+            res = await asyncio.to_thread(self._perform_update_sync, info)
+            if res.get("ok"):
+                self._update_cache = None
+                if not self._is_millennium():
+                    await self._sync_config_with_retry(attempts=20)
+            return res
+        except Exception as exc:
+            return {"ok": False, "error": f"Update failed: {exc}"}
 
     async def restart_daemon(self) -> Dict[str, Any]:
         self._stop_daemon()

@@ -692,15 +692,21 @@ pub fn move_active_streams_to_sink(sink_name: &str) {
         return;
     }
     for line in String::from_utf8_lossy(&output.stdout).lines() {
-        // Don't loop our own spatialpods_output stream back into spatialpods_virtual_71!
+        // Don't loop our own spatialpods_output stream or internal PipeWire filter-chain streams (client "-")!
         if line.contains("spatialpods_output") || line.contains("SpatialPods") {
             continue;
         }
-        if let Some(id) = line.split_whitespace().next() {
-            let _ = Command::new(&pactl)
-                .args(["move-sink-input", id, sink_name])
-                .status();
+        let mut cols = line.split_whitespace();
+        let Some(id) = cols.next() else { continue };
+        let _sink = cols.next();
+        if cols.next() == Some("-") {
+            continue;
         }
+        let _ = Command::new(&pactl)
+            .args(["move-sink-input", id, sink_name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 

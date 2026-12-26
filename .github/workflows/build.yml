@@ -20,6 +20,7 @@ jobs:
       - run: pnpm install --no-frozen-lockfile
       - run: pnpm run typecheck
       - run: pnpm run build
+      - run: pnpm run build:millennium
 
   daemon:
     runs-on: ubuntu-22.04
@@ -41,8 +42,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Syntax check Decky backend
-        run: python3 -m py_compile main.py
+      - name: Syntax check Decky & Millennium backends
+        run: python3 -m py_compile main.py millennium/daemon.py
       - name: Verify MagicPodsCore head-tracking patch applies cleanly
         run: |
           git clone --depth 1 https://github.com/steam3d/MagicPodsCore.git /tmp/MagicPodsCore

@@ -24,11 +24,12 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Build Decky frontend
+      - name: Build Decky and Millennium frontends
         run: |
           pnpm install --no-frozen-lockfile
           pnpm run typecheck
           pnpm run build
+          pnpm run build:millennium
 
       - name: Install PipeWire dev headers and patchelf
         run: |
@@ -43,10 +44,10 @@ jobs:
           cargo test
           cargo build --release
 
-      - name: Syntax check Decky backend
-        run: python3 -m py_compile main.py
+      - name: Syntax check Decky & Millennium backends
+        run: python3 -m py_compile main.py millennium/daemon.py
 
-      - name: Package SpatialPods-Decky.zip
+      - name: Package SpatialPods-Decky.zip and SpatialPods-Millennium.zip
         run: |
           mkdir -p bin out/SpatialPods
           cp daemon/target/release/spatialpods-daemon bin/spatialpods-daemon
@@ -55,6 +56,20 @@ jobs:
           cp -r dist bin assets out/SpatialPods/
           (cd out && zip -r SpatialPods-Decky.zip SpatialPods)
 
+          mkdir -p out/SpatialPods-Millennium/plugin/backend \
+                   out/SpatialPods-Millennium/plugin/.millennium/Dist \
+                   out/SpatialPods-Millennium/app/bin \
+                   out/SpatialPods-Millennium/app/millennium
+          cp millennium/plugin.json out/SpatialPods-Millennium/plugin/plugin.json
+          cp millennium/backend/main.lua out/SpatialPods-Millennium/plugin/backend/main.lua
+          cp millennium/dist/index.js out/SpatialPods-Millennium/plugin/.millennium/Dist/index.js
+          cp main.py package.json LICENSE README.md out/SpatialPods-Millennium/app/
+          cp millennium/daemon.py out/SpatialPods-Millennium/app/millennium/daemon.py
+          chmod +x out/SpatialPods-Millennium/app/millennium/daemon.py
+          install -m 755 bin/spatialpods-daemon out/SpatialPods-Millennium/app/bin/spatialpods-daemon
+          cp -r assets out/SpatialPods-Millennium/app/assets
+          (cd out/SpatialPods-Millennium && zip -r ../SpatialPods-Millennium.zip plugin app)
+
       - name: Build patched MagicPodsCore (head-tracking)
         run: |
           ./magicpods-core-patch/build-patched-core.sh
@@ -62,7 +77,7 @@ jobs:
 
       - name: Generate SHA256 checksums
         working-directory: out
-        run: sha256sum SpatialPods-Decky.zip magicpodscore-headtracking-linux-x86_64.tar.gz > SHA256SUMS.txt
+        run: sha256sum SpatialPods-Decky.zip SpatialPods-Millennium.zip magicpodscore-headtracking-linux-x86_64.tar.gz > SHA256SUMS.txt
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -70,11 +85,15 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            ### Quick Install (Decky Loader)
+            ### Quick Install (Decky Loader — SteamOS)
             1. In Decky Loader settings, enable **Developer Mode** -> **Install Plugin from URL** (or **Install Plugin from ZIP**).
             2. Point to `SpatialPods-Decky.zip` from the assets below.
             3. *(Optional for shared Head Tracking with MagicPods)* Download `magicpodscore-headtracking-linux-x86_64.tar.gz`, extract `magicpodscore`, and run `./scripts/install-magicpods-patch.sh ./magicpodscore`.
+
+            ### Quick Install (Millennium — Bazzite / Desktop Steam)
+            - Run `./scripts/install-millennium.sh` once; future updates can be installed in one click directly inside the SpatialPods panel (**Check for Updates** / **Update Now**), which downloads and verifies `SpatialPods-Millennium.zip`.
           files: |
             out/SpatialPods-Decky.zip
+            out/SpatialPods-Millennium.zip
             out/magicpodscore-headtracking-linux-x86_64.tar.gz
             out/SHA256SUMS.txt

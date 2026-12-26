@@ -238,6 +238,10 @@ fn apply_magicpods_event(val: &Value, snap: &mut MagicPodsSnapshot) {
         let addr = info.get("address").and_then(|a| a.as_str());
         if let Some(caps) = info.get("capabilities") {
             let has_ht = caps.get("headTracking").is_some();
+            let ht_selected = caps
+                .get("headTracking")
+                .and_then(|h| h.get("selected"))
+                .and_then(|b| b.as_bool());
             let (in_ear, ear_status) = parse_in_ear(caps);
             let (codec_sel, codec_opts) = parse_bluetooth_codec(caps);
 
@@ -246,6 +250,9 @@ fn apply_magicpods_event(val: &Value, snap: &mut MagicPodsSnapshot) {
                     if has_ht {
                         active.magicpods_head_tracking_api = true;
                         active.supports_head_tracking = true;
+                    }
+                    if ht_selected.is_some() {
+                        active.magicpods_head_tracking_selected = ht_selected;
                     }
                     if in_ear.is_some() {
                         active.in_ear = in_ear;
@@ -271,6 +278,7 @@ fn apply_magicpods_event(val: &Value, snap: &mut MagicPodsSnapshot) {
                     ear_status,
                     supports_head_tracking: has_ht,
                     magicpods_head_tracking_api: has_ht,
+                    magicpods_head_tracking_selected: ht_selected,
                     bluetooth_codec: codec_sel,
                     bluetooth_codec_options: codec_opts,
                     source: "magicpods".to_string(),
@@ -282,6 +290,9 @@ fn apply_magicpods_event(val: &Value, snap: &mut MagicPodsSnapshot) {
 
 fn merge_preserved_caps(dst: &mut ActiveDevice, prev: &ActiveDevice) {
     dst.magicpods_head_tracking_api |= prev.magicpods_head_tracking_api;
+    if dst.magicpods_head_tracking_selected.is_none() {
+        dst.magicpods_head_tracking_selected = prev.magicpods_head_tracking_selected;
+    }
     if dst.in_ear.is_none() {
         dst.in_ear = prev.in_ear;
     }
@@ -392,6 +403,10 @@ fn parse_device(v: &Value) -> Option<ActiveDevice> {
     let magicpods_head_tracking_api = caps
         .and_then(|c| c.get("headTracking"))
         .is_some();
+    let magicpods_head_tracking_selected = caps
+        .and_then(|c| c.get("headTracking"))
+        .and_then(|h| h.get("selected"))
+        .and_then(|b| b.as_bool());
 
     let (in_ear, ear_status) = caps.map(parse_in_ear).unwrap_or((None, None));
     let (bluetooth_codec, bluetooth_codec_options) = caps
@@ -411,6 +426,7 @@ fn parse_device(v: &Value) -> Option<ActiveDevice> {
         ear_status,
         supports_head_tracking,
         magicpods_head_tracking_api,
+        magicpods_head_tracking_selected,
         bluetooth_codec,
         bluetooth_codec_options,
         source: "magicpods".to_string(),
