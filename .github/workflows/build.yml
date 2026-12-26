@@ -28,9 +28,12 @@ jobs:
       - name: Install PipeWire dev headers
         run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run daemon tests and release build
+        with:
+          components: clippy
+      - name: Run daemon clippy, tests, and release build
         working-directory: daemon
         run: |
+          cargo clippy --all-targets -- -D warnings
           cargo test
           cargo build --release
 

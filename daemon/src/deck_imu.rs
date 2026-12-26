@@ -54,7 +54,7 @@ pub struct DeckImuHandle {
 impl DeckImuHandle {
     pub fn new() -> Arc<Self> {
         let available = is_steam_deck_hardware()
-            || find_deck_hidraw_device().is_some()
+            || !find_deck_hidraw_devices().is_empty()
             || find_deck_motion_device().is_some();
         Arc::new(Self {
             available: AtomicBool::new(available),
@@ -208,11 +208,13 @@ impl MahonyAhrs {
     }
 }
 
+type ImuVecs = ([f32; 3], [f32; 3]);
+
 /// Parse a 64-byte Steam Deck HID input report (`ID_CONTROLLER_DECK_STATE = 0x09` at byte 2).
 /// Matches upstream Linux `drivers/hid/hid-steam.c` `steam_deck_imu_mappings`:
 ///   accel: X=+le16[24..26], Z=-le16[26..28], Y=+le16[28..30] (16384 counts/g)
 ///   gyro:  X=+le16[30..32], Z=-le16[32..34], Y=+le16[34..36] (16 counts/(deg/s))
-pub fn parse_deck_hid_report(buf: &[u8]) -> Option<([f32; 3], [f32; 3])> {
+pub fn parse_deck_hid_report(buf: &[u8]) -> Option<ImuVecs> {
     // Some hidraw descriptors prepend a 0x00 report ID byte; handle both 64-byte and 65-byte frames.
     let data = if buf.len() >= 64 && buf[0] == 0x01 && buf[2] == 0x09 {
         buf
@@ -236,11 +238,14 @@ pub fn parse_deck_hid_report(buf: &[u8]) -> Option<([f32; 3], [f32; 3])> {
     Some((accel_g, gyro_rad))
 }
 
-/// Find the passive `/dev/hidraw*` node for Valve's Steam Deck controller (VID 0x28DE, PID 0x1205).
-/// Unlike `evdev` (which `hid-steam` silences while Steam Game Mode holds the controller),
-/// `/dev/hidraw*` supports multiple passive readers simultaneously in Game Mode.
-fn find_deck_hidraw_device() -> Option<(PathBuf, File)> {
-    let entries = std::fs::read_dir("/sys/class/hidraw").ok()?;
+/// Find all passive `/dev/hidraw*` nodes for Valve's Steam Deck controller (VID 0x28DE, PID 0x1205).
+/// The Deck USB composite device exposes 3 hidraw interfaces (mouse, keyboard, and controller/IMU),
+/// so we sort interface 02 (controller) first and probe all candidates for `ID_CONTROLLER_DECK_STATE (0x09)`.
+fn find_deck_hidraw_devices() -> Vec<(PathBuf, File)> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/hidraw") else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(u8, PathBuf, File)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(fname) = name.to_str() else { continue };
@@ -260,7 +265,39 @@ fn find_deck_hidraw_device() -> Option<(PathBuf, File)> {
         else {
             continue;
         };
-        return Some((dev_path, file));
+        // Prefer USB interface :1.2 (gamepad/IMU) over :1.0/:1.1 (mouse/keyboard).
+        let rank = if uevent.contains("/input2") || uevent.contains(":1.2") {
+            0
+        } else {
+            1
+        };
+        ranked.push((rank, dev_path, file));
+    }
+    ranked.sort_by_key(|(rank, _, _)| *rank);
+    ranked.into_iter().map(|(_, p, f)| (p, f)).collect()
+}
+
+/// Probe all matching Steam Deck hidraw interfaces for up to 400ms and lock onto whichever
+/// interface emits `ID_CONTROLLER_DECK_STATE (0x09)` IMU packets.
+fn select_streaming_deck_hidraw() -> Option<(PathBuf, File, ImuVecs)> {
+    let mut candidates = find_deck_hidraw_devices();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut buf = [0u8; 128];
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        for idx in 0..candidates.len() {
+            if let Ok(n) = candidates[idx].1.read(&mut buf) {
+                if n >= 64 {
+                    if let Some(sample) = parse_deck_hid_report(&buf[..n]) {
+                        let (path, file) = candidates.swap_remove(idx);
+                        return Some((path, file, sample));
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
     }
     None
 }
@@ -283,11 +320,15 @@ pub fn spawn_deck_imu_reader(handle: Arc<DeckImuHandle>, enabled_flag: Arc<Atomi
                     continue;
                 }
 
-                // Preferred: passive hidraw (works in SteamOS Game Mode while Steam owns the controller)
-                if let Some((_path, mut file)) = find_deck_hidraw_device() {
+                // Preferred: passive hidraw (probed across all 28DE:1205 interfaces for Game Mode compatibility)
+                if let Some((_path, mut file, first_sample)) = select_streaming_deck_hidraw() {
                     handle.available.store(true, Ordering::Relaxed);
                     let mut ahrs = MahonyAhrs::new();
                     let mut last_ts = Instant::now();
+                    let q0 = ahrs.update(first_sample.0, first_sample.1, 0.004);
+                    if let Ok(mut g) = handle.latest.write() {
+                        *g = Some((q0, last_ts));
+                    }
                     let mut idle_ticks = 0u32;
 
                     loop {
@@ -312,8 +353,7 @@ pub fn spawn_deck_imu_reader(handle: Arc<DeckImuHandle>, enabled_flag: Arc<Atomi
                             Ok(_) => std::thread::sleep(Duration::from_millis(4)),
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 idle_ticks += 1;
-                                // If this hidraw interface emits no deck state reports after 1.5s, fall through to evdev.
-                                if idle_ticks > 375 && handle.latest_quat().is_none() {
+                                if idle_ticks > 375 {
                                     break;
                                 }
                                 std::thread::sleep(Duration::from_millis(4));

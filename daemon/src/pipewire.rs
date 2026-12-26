@@ -125,6 +125,16 @@ pub struct PipeWireEngine {
     conf_path: PathBuf,
 }
 
+pub struct PipeWireGraphParams<'a> {
+    pub sofa_path: &'a Path,
+    pub target_sink: Option<&'a str>,
+    pub radius: f32,
+    pub room_ambience: f32,
+    pub stage_width_deg: f32,
+    pub lr_balance_db: f32,
+    pub bass_boost_db: f32,
+}
+
 impl PipeWireEngine {
     pub fn new() -> Self {
         let runtime_dir =
@@ -163,16 +173,12 @@ impl PipeWireEngine {
         self.active_target_sink.clone()
     }
 
-    pub fn ensure_started(
-        &mut self,
-        sofa_path: &Path,
-        target_sink: Option<&str>,
-        radius: f32,
-        room_ambience: f32,
-        stage_width_deg: f32,
-        lr_balance_db: f32,
-        bass_boost_db: f32,
-    ) -> Result<u32, String> {
+    pub fn ensure_started(&mut self, params: &PipeWireGraphParams<'_>) -> Result<u32, String> {
+        let sofa_path = params.sofa_path;
+        let target_sink = params.target_sink;
+        let room_ambience = params.room_ambience;
+        let lr_balance_db = params.lr_balance_db;
+        let bass_boost_db = params.bass_boost_db;
         let desired_target = target_sink.map(|s| s.to_string());
         let ambience_pct = (room_ambience.clamp(0.0, 1.0) * 100.0).round() as i32;
         let balance_tenth_db = (lr_balance_db.clamp(-3.0, 3.0) * 10.0).round() as i32;
@@ -217,15 +223,7 @@ impl PipeWireEngine {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        let conf = build_filter_chain_conf(
-            sofa_path,
-            target_sink,
-            radius,
-            room_ambience,
-            stage_width_deg,
-            lr_balance_db,
-            bass_boost_db,
-        );
+        let conf = build_filter_chain_conf(params);
         std::fs::write(&self.conf_path, conf)
             .map_err(|e| format!("failed to write filter-chain config: {e}"))?;
 
@@ -456,15 +454,14 @@ pub fn compute_lr_gains(sofa_path: &Path, lr_balance_db: f32) -> (f32, f32) {
     (user_l, cal.right_trim * user_r)
 }
 
-pub fn build_filter_chain_conf(
-    sofa_path: &Path,
-    target_sink: Option<&str>,
-    radius: f32,
-    room_ambience: f32,
-    stage_width_deg: f32,
-    lr_balance_db: f32,
-    bass_boost_db: f32,
-) -> String {
+pub fn build_filter_chain_conf(params: &PipeWireGraphParams<'_>) -> String {
+    let sofa_path = params.sofa_path;
+    let target_sink = params.target_sink;
+    let radius = params.radius;
+    let room_ambience = params.room_ambience;
+    let stage_width_deg = params.stage_width_deg;
+    let lr_balance_db = params.lr_balance_db;
+    let bass_boost_db = params.bass_boost_db;
     let sofa = escape_spa_string(&sofa_path.to_string_lossy());
     let cal = calibration_for_sofa(sofa_path);
     let low_shelf_total = cal.low_shelf_db + bass_boost_db.clamp(-3.0, 6.0);

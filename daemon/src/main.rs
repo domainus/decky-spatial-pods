@@ -7,7 +7,7 @@ mod math;
 mod opentrack;
 mod pipewire;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -34,7 +34,8 @@ use crate::math::{
 use crate::opentrack::run_opentrack_listener;
 use crate::pipewire::{
     cleanup_stale_filter_chains, detect_bluetooth_codec, find_bluetooth_sink_for_mac,
-    set_bluetooth_codec, spawn_speaker_test_sweep, PipeWireEngine,
+    move_active_streams_to_sink, set_bluetooth_codec, spawn_speaker_test_sweep, PipeWireEngine,
+    PipeWireGraphParams, VIRTUAL_SINK_NAME,
 };
 
 #[derive(Debug, Deserialize)]
@@ -245,26 +246,17 @@ impl RuntimeState {
             .filter(|s| !s.is_empty())
             .or_else(|| find_bluetooth_sink_for_mac(connected_mac.as_deref()));
 
-        let bypass = if self.config.auto_activate_on_airpods {
-            if mp.connected && connected_device.is_none() {
-                Some("disconnected".to_string())
-            } else if !mp.connected && bt_sink.is_none() {
-                Some("disconnected".to_string())
-            } else {
-                None
-            }
+        let bypass = if self.config.auto_activate_on_airpods
+            && ((mp.connected && connected_device.is_none()) || (!mp.connected && bt_sink.is_none()))
+        {
+            Some("disconnected".to_string())
+        } else if self.config.pause_on_ear_remove
+            && connected_device.and_then(|d| d.in_ear) == Some(false)
+        {
+            Some("not_worn".to_string())
         } else {
             None
-        }
-        .or_else(|| {
-            if self.config.pause_on_ear_remove
-                && connected_device.and_then(|d| d.in_ear) == Some(false)
-            {
-                Some("not_worn".to_string())
-            } else {
-                None
-            }
-        });
+        };
 
         if let Some(reason) = bypass {
             self.bypass_reason = Some(reason);
@@ -289,15 +281,16 @@ impl RuntimeState {
             return;
         };
 
-        match self.pw.ensure_started(
-            &sofa_path,
-            bt_sink.as_deref(),
-            self.config.speaker_radius,
-            self.config.room_ambience,
-            self.config.stage_width_deg,
-            self.config.lr_balance_db,
-            self.config.bass_boost_db,
-        ) {
+        let graph_params = PipeWireGraphParams {
+            sofa_path: &sofa_path,
+            target_sink: bt_sink.as_deref(),
+            radius: self.config.speaker_radius,
+            room_ambience: self.config.room_ambience,
+            stage_width_deg: self.config.stage_width_deg,
+            lr_balance_db: self.config.lr_balance_db,
+            bass_boost_db: self.config.bass_boost_db,
+        };
+        match self.pw.ensure_started(&graph_params) {
             Ok(_) => {
                 self.last_error = None;
             }
@@ -763,11 +756,25 @@ async fn main() {
                             Ok(ControlRequest::SetCodec { profile }) => {
                                 let mut guard = st.lock().await;
                                 match guard.apply_codec(&profile) {
-                                    Ok(()) => ControlResponse {
-                                        ok: true,
-                                        status: Some(guard.current_status()),
-                                        error: None,
-                                    },
+                                    Ok(()) => {
+                                        // WirePlumber recreates bluez_output.* ~500-800ms after a codec switch;
+                                        // schedule a delayed re-reconcile & stream check so audio stays seamless.
+                                        let st_delay = st.clone();
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(Duration::from_millis(1000)).await;
+                                            let mut g = st_delay.lock().await;
+                                            g.codec_cache.0 = Instant::now() - Duration::from_secs(10);
+                                            g.reconcile();
+                                            if g.pw.is_active() {
+                                                move_active_streams_to_sink(VIRTUAL_SINK_NAME);
+                                            }
+                                        });
+                                        ControlResponse {
+                                            ok: true,
+                                            status: Some(guard.current_status()),
+                                            error: None,
+                                        }
+                                    }
                                     Err(e) => ControlResponse {
                                         ok: false,
                                         status: Some(guard.current_status()),
@@ -836,7 +843,7 @@ async fn main() {
     }
 }
 
-fn run_smoke_test(assets_dir: &PathBuf) {
+fn run_smoke_test(assets_dir: &Path) {
     let profiles = discover_profiles(assets_dir);
     assert!(
         !profiles.is_empty(),
@@ -851,8 +858,17 @@ fn run_smoke_test(assets_dir: &PathBuf) {
         .clone();
     println!("Smoke testing PipeWire SOFA engine with {}", sofa.display());
     let mut pw = PipeWireEngine::new();
+    let params = PipeWireGraphParams {
+        sofa_path: &sofa,
+        target_sink: None,
+        radius: 2.5,
+        room_ambience: 0.35,
+        stage_width_deg: 42.0,
+        lr_balance_db: 0.0,
+        bass_boost_db: 1.5,
+    };
     let node_id = pw
-        .ensure_started(&sofa, None, 2.5, 0.35, 42.0, 0.0, 1.5)
+        .ensure_started(&params)
         .expect("failed to start PipeWire 7.1 SOFA virtual sink");
     println!("Virtual 7.1 sink active (node_id={node_id})");
 

@@ -1,61 +1,41 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpatialMode {
+    #[default]
     Off,
     Static,
     HeadTracked,
 }
 
-impl Default for SpatialMode {
-    fn default() -> Self {
-        Self::Off
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackingAnchor {
+    #[default]
     FixedScreen,
     AutoRecenter,
 }
 
-impl Default for TrackingAnchor {
-    fn default() -> Self {
-        Self::FixedScreen
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImuSourceMode {
+    #[default]
     Auto,
     MagicPods,
     DirectL2cap,
     OpenTrack,
 }
 
-impl Default for ImuSourceMode {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecenterHotkey {
     Off,
+    #[default]
     L1R1L3,
     L1R1R3,
     SelectR3,
-}
-
-impl Default for RecenterHotkey {
-    fn default() -> Self {
-        Self::L1R1L3
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

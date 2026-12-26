@@ -132,12 +132,11 @@ class Plugin:
         self._active_device_mac = new_mac
         self._active_device_name = new_name
 
-        if changed and new_mac and self._state.get("use_per_device", True):
-            if new_mac in self._state.get("per_device", {}):
-                try:
-                    return self._send_ipc({"cmd": "set_config", "config": self._effective_config()})
-                except Exception:
-                    pass
+        if changed and self._state.get("use_per_device", True):
+            try:
+                return self._send_ipc({"cmd": "set_config", "config": self._effective_config()})
+            except Exception:
+                pass
         return resp
 
     def _find_daemon_bin(self) -> Optional[Path]:
@@ -407,20 +406,17 @@ class Plugin:
             per_game = self._state.setdefault("per_game", {})
             entry = per_game.setdefault(self._active_app_id, {})
             entry.update(partial)
+        elif self._state.get("use_per_device", True) and self._active_device_mac:
+            dev_patch = {k: v for k, v in partial.items() if k in PER_DEVICE_KEYS}
+            global_patch = {k: v for k, v in partial.items() if k not in PER_DEVICE_KEYS}
+            if dev_patch:
+                per_dev = self._state.setdefault("per_device", {})
+                dev_entry = per_dev.setdefault(self._active_device_mac, {})
+                dev_entry.update(dev_patch)
+            if global_patch:
+                self._state["global"].update(global_patch)
         else:
-            if self._state.get("use_per_device", True) and self._active_device_mac:
-                dev_patch = {k: v for k, v in partial.items() if k in PER_DEVICE_KEYS}
-                global_patch = {k: v for k, v in partial.items() if k not in PER_DEVICE_KEYS}
-                if dev_patch:
-                    per_dev = self._state.setdefault("per_device", {})
-                    dev_entry = per_dev.setdefault(self._active_device_mac, {})
-                    dev_entry.update(dev_patch)
-                if global_patch:
-                    self._state["global"].update(global_patch)
-                # Also keep global acoustic fallback in sync when no device-specific baseline existed
-                self._state["global"].update(dev_patch)
-            else:
-                self._state["global"].update(partial)
+            self._state["global"].update(partial)
 
         self._save_settings()
         cfg = self._effective_config()
@@ -450,6 +446,16 @@ class Plugin:
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         return self._decorate(resp)
+
+    async def reset_tuning(self) -> Dict[str, Any]:
+        return await self.set_config(
+            {
+                "room_ambience": DEFAULT_CONFIG["room_ambience"],
+                "stage_width_deg": DEFAULT_CONFIG["stage_width_deg"],
+                "lr_balance_db": DEFAULT_CONFIG["lr_balance_db"],
+                "bass_boost_db": DEFAULT_CONFIG["bass_boost_db"],
+            }
+        )
 
     async def set_use_per_device(self, enabled: bool) -> Dict[str, Any]:
         self._state["use_per_device"] = bool(enabled)

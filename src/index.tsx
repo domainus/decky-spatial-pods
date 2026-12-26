@@ -133,6 +133,7 @@ const setConfigRpc = callable<[Partial<DaemonConfig>], StatusResponse>("set_conf
 const recenterRpc = callable<[], StatusResponse>("recenter");
 const setCodecRpc = callable<[string], StatusResponse>("set_codec");
 const testSweepRpc = callable<[], StatusResponse>("test_sweep");
+const resetTuningRpc = callable<[], StatusResponse>("reset_tuning");
 const setUsePerDeviceRpc = callable<[boolean], StatusResponse>("set_use_per_device");
 const importSofaRpc = callable<[string], StatusResponse>("import_sofa");
 const deleteCustomSofaRpc = callable<[string], StatusResponse>("delete_custom_sofa");
@@ -498,6 +499,15 @@ function Content() {
                 Test 7.1 Speakers (Sweep)
               </ButtonItem>
             </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                disabled={busy}
+                onClick={() => void resetTuningRpc().then((next) => setResp(next))}
+              >
+                Reset Audio Tuning
+              </ButtonItem>
+            </PanelSectionRow>
           </>
         )}
 
@@ -808,12 +818,25 @@ export default definePlugin(() => {
   };
   const listener = addEventListener<[RecenterEvent]>("spatialpods_recentered", onRecentered);
 
+  // Track active Steam App in the background so Per-Game Profiles switch hands-free
+  // even when the SpatialPods QAM panel is closed.
+  let lastAppId: string | null = getRunningAppId();
+  void setActiveAppRpc(lastAppId).catch(() => {});
+  const appPollTimer = window.setInterval(() => {
+    const currentAppId = getRunningAppId();
+    if (currentAppId !== lastAppId) {
+      lastAppId = currentAppId;
+      void setActiveAppRpc(currentAppId).catch(() => {});
+    }
+  }, 3000);
+
   return {
     name: "SpatialPods",
     titleView: <div className={staticClasses.Title}>SpatialPods</div>,
     content: <Content />,
     icon: <FaHeadphones />,
     onDismount() {
+      window.clearInterval(appPollTimer);
       removeEventListener("spatialpods_recentered", listener);
     },
   };
