@@ -147,6 +147,11 @@ impl PipeWireEngine {
         }
 
         self.stop_process_only();
+        // Wait briefly for the prior virtual sink to disappear so bridge.node_id() tracks the new node.
+        let clear_deadline = Instant::now() + Duration::from_millis(400);
+        while self.node_id() != 0 && Instant::now() < clear_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         let conf = build_filter_chain_conf(sofa_path, target_sink, radius, room_ambience);
         std::fs::write(&self.conf_path, conf)
@@ -195,6 +200,7 @@ impl PipeWireEngine {
             let id = self.node_id();
             if id != 0 {
                 let _ = set_default_sink_by_id(id);
+                move_active_streams_to_sink(VIRTUAL_SINK_NAME);
                 return Ok(id);
             }
             std::thread::sleep(Duration::from_millis(40));
@@ -203,6 +209,7 @@ impl PipeWireEngine {
         // Fallback lookup via pw-dump if registry callback lagged.
         if let Some(id) = find_node_id_by_name(VIRTUAL_SINK_NAME) {
             let _ = set_default_sink_by_id(id);
+            move_active_streams_to_sink(VIRTUAL_SINK_NAME);
             return Ok(id);
         }
 
@@ -223,6 +230,11 @@ impl PipeWireEngine {
 
     pub fn stop(&mut self) {
         self.stop_process_only();
+        // Wait briefly for the prior virtual sink to disappear so bridge.node_id() tracks the new node.
+        let clear_deadline = Instant::now() + Duration::from_millis(400);
+        while self.node_id() != 0 && Instant::now() < clear_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // Restore underlying Bluetooth sink or previous default sink.
         let restore_target = self
             .active_target_sink
@@ -232,6 +244,7 @@ impl PipeWireEngine {
             if let Some(id) = find_node_id_by_name(&name) {
                 let _ = set_default_sink_by_id(id);
             }
+            move_active_streams_to_sink(&name);
         }
         self.active_sofa = None;
     }
@@ -517,4 +530,37 @@ pub fn set_default_sink_by_id(id: u32) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Move all currently playing streams onto `sink_name` so switching HRTF profiles or
+/// enabling spatial audio immediately takes over already-running games.
+pub fn move_active_streams_to_sink(sink_name: &str) {
+    let pactl = tool_bin("pactl");
+    let Ok(output) = Command::new(&pactl)
+        .args(["list", "short", "sink-inputs"])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        // Don't loop our own spatialpods_output stream back into spatialpods_virtual_71!
+        if line.contains("spatialpods_output") || line.contains("SpatialPods") {
+            continue;
+        }
+        if let Some(id) = line.split_whitespace().next() {
+            let _ = Command::new(&pactl)
+                .args(["move-sink-input", id, sink_name])
+                .status();
+        }
+    }
+}
+
+/// Kill any orphaned filter-chain pipewire processes left over from a prior crash.
+pub fn cleanup_stale_filter_chains() {
+    let _ = Command::new("pkill")
+        .args(["-f", "[s]patialpods-filter-chain.conf"])
+        .status();
 }

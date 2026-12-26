@@ -227,8 +227,15 @@ class Plugin:
 
     # --- Frontend RPC methods ---
 
+    def _daemon_reachable(self) -> bool:
+        try:
+            resp = self._send_ipc({"cmd": "get_status"}, timeout=0.5)
+            return bool(resp.get("ok"))
+        except Exception:
+            return False
+
     async def get_status(self) -> Dict[str, Any]:
-        if not (self._daemon_proc and self._daemon_proc.poll() is None):
+        if not (self._daemon_proc and self._daemon_proc.poll() is None) and not self._daemon_reachable():
             self._start_daemon()
             await asyncio.sleep(0.25)
 

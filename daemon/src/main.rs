@@ -24,7 +24,7 @@ use crate::magicpods::{
 };
 use crate::math::{rotated_speakers_71, static_speakers_71, HeadTrackerFilter};
 use crate::opentrack::run_opentrack_listener;
-use crate::pipewire::{find_bluetooth_sink_for_mac, PipeWireEngine};
+use crate::pipewire::{cleanup_stale_filter_chains, find_bluetooth_sink_for_mac, PipeWireEngine};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -300,6 +300,25 @@ fn default_control_socket() -> PathBuf {
     PathBuf::from(runtime).join("spatialpods.sock")
 }
 
+/// Ensure only one spatialpods-daemon instance owns the runtime socket and PipeWire filter-chain.
+fn enforce_single_instance() {
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let pid_path = PathBuf::from(runtime).join("spatialpods-daemon.pid");
+    let my_pid = std::process::id();
+
+    if let Ok(text) = std::fs::read_to_string(&pid_path) {
+        if let Ok(old_pid) = text.trim().parse::<u32>() {
+            if old_pid != my_pid && old_pid > 1 {
+                unsafe {
+                    libc::kill(old_pid as libc::pid_t, libc::SIGTERM);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    let _ = std::fs::write(&pid_path, format!("{my_pid}\n"));
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -330,6 +349,9 @@ async fn main() {
         run_smoke_test(&assets_dir);
         return;
     }
+
+    enforce_single_instance();
+    cleanup_stale_filter_chains();
 
     let (mp_state_tx, mp_state_rx) = watch::channel(MagicPodsSnapshot::default());
     let (mp_cmd_tx, mp_cmd_rx) = mpsc::channel::<MagicPodsCommand>(16);
