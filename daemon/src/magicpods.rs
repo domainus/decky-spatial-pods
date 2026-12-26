@@ -160,10 +160,20 @@ pub fn spawn_magicpods_ws_client(
 fn apply_magicpods_event(val: &Value, snap: &mut MagicPodsSnapshot) {
     // Full device list ("headphones": [...]) or single device update ("headphone": {...})
     if let Some(arr) = val.get("headphones").and_then(|v| v.as_array()) {
+        let prev = snap.active_device.clone();
         let mut chosen: Option<ActiveDevice> = None;
         for item in arr {
-            if let Some(dev) = parse_device(item) {
+            if let Some(mut dev) = parse_device(item) {
                 if dev.connected {
+                    // Preserve capability flags already learned from "info" messages.
+                    if let Some(ref p) = prev {
+                        if p.address == dev.address {
+                            dev.magicpods_head_tracking_api |= p.magicpods_head_tracking_api;
+                            if dev.in_ear.is_none() {
+                                dev.in_ear = p.in_ear;
+                            }
+                        }
+                    }
                     chosen = Some(dev);
                     break;
                 }
@@ -173,8 +183,16 @@ fn apply_magicpods_event(val: &Value, snap: &mut MagicPodsSnapshot) {
     }
 
     if let Some(hp) = val.get("headphone") {
-        if let Some(dev) = parse_device(hp) {
+        if let Some(mut dev) = parse_device(hp) {
             if dev.connected {
+                if let Some(ref p) = snap.active_device {
+                    if p.address == dev.address {
+                        dev.magicpods_head_tracking_api |= p.magicpods_head_tracking_api;
+                        if dev.in_ear.is_none() {
+                            dev.in_ear = p.in_ear;
+                        }
+                    }
+                }
                 snap.active_device = Some(dev);
             } else if snap
                 .active_device
@@ -186,6 +204,60 @@ fn apply_magicpods_event(val: &Value, snap: &mut MagicPodsSnapshot) {
             }
         }
     }
+
+    // MagicPodsCore reports live device capabilities under top-level "info": { "address", "capabilities": {...} }
+    if let Some(info) = val.get("info") {
+        let addr = info.get("address").and_then(|a| a.as_str());
+        if let Some(caps) = info.get("capabilities") {
+            let has_ht = caps.get("headTracking").is_some();
+            let in_ear = parse_in_ear(caps);
+
+            if let Some(ref mut active) = snap.active_device {
+                if addr.is_none() || addr == Some(active.address.as_str()) {
+                    if has_ht {
+                        active.magicpods_head_tracking_api = true;
+                        active.supports_head_tracking = true;
+                    }
+                    if in_ear.is_some() {
+                        active.in_ear = in_ear;
+                    }
+                }
+            } else if let Some(a) = addr {
+                snap.active_device = Some(ActiveDevice {
+                    name: "AirPods".to_string(),
+                    address: a.to_string(),
+                    vendor: 76,
+                    model: 0,
+                    connected: true,
+                    in_ear,
+                    supports_head_tracking: has_ht,
+                    magicpods_head_tracking_api: has_ht,
+                    source: "magicpods".to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn parse_in_ear(caps: &Value) -> Option<bool> {
+    if let Some(state) = caps
+        .get("earDetectionState")
+        .and_then(|e| e.get("selected"))
+        .and_then(|v| v.as_i64())
+    {
+        return Some(state > 0);
+    }
+    caps.get("earDetection")
+        .and_then(|e| e.get("ear"))
+        .and_then(|ear| {
+            let left = ear.get("left").and_then(|x| x.as_u64()).unwrap_or(0);
+            let right = ear.get("right").and_then(|x| x.as_u64()).unwrap_or(0);
+            if left == 0 && right == 0 {
+                None
+            } else {
+                Some(true)
+            }
+        })
 }
 
 fn parse_device(v: &Value) -> Option<ActiveDevice> {

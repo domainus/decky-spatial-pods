@@ -77,7 +77,7 @@ new file mode 100644
 index 0000000..b7b5a96
 --- /dev/null
 +++ b/src/device/capabilities/aap/AapHeadTrackingCapability.cpp
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,440 @@
 +// MagicPodsCore Head Tracking Extension (GPL-3.0)
 +// Streams AirPods AAP 0x17 IMU orientation to $XDG_RUNTIME_DIR/magicpods-imu.sock
 +
@@ -220,6 +220,14 @@ index 0000000..b7b5a96
 +                    const unsigned char* sub = pb + pos;
 +                    pos += static_cast<size_t>(subLen);
 +
++                    if (fieldNum == 3 && subLen >= 60)
++                    {
++                        serviceOut = static_cast<int>(
++                            static_cast<uint16_t>(sub[0]) | (static_cast<uint16_t>(sub[1]) << 8));
++                        payloadOut = sub + 2;
++                        payloadLenOut = static_cast<size_t>(subLen - 2);
++                        return true;
++                    }
 +                    if (fieldNum == 7)
 +                    {
 +                        int svc = -1;

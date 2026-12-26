@@ -30,10 +30,16 @@ git clone --depth 1 https://github.com/steam3d/MagicPodsCore.git "$WORK_DIR/Magi
 echo "==> Applying head-tracking.patch"
 git -C "$WORK_DIR/MagicPodsCore" apply "$PATCH_FILE"
 
+# Enable parallel C++ compilation inside the container build
+sed -i 's/RUN cmake --build \.\//RUN cmake --build .\/ -j$(nproc)/' "$WORK_DIR/MagicPodsCore/Dockerfile"
+
 echo "==> Building SteamOS-compatible magicpodscore via $CONTAINER_TOOL"
 mkdir -p "$OUT_DIR"
 "$CONTAINER_TOOL" build --output type=local,dest="$OUT_DIR" "$WORK_DIR/MagicPodsCore"
 chmod +x "$OUT_DIR/magicpodscore"
+if command -v patchelf >/dev/null 2>&1; then
+  patchelf --set-rpath '$ORIGIN/lib' "$OUT_DIR/magicpodscore"
+fi
 
 echo "==> Built patched magicpodscore at $OUT_DIR/magicpodscore"
 ls -lh "$OUT_DIR/magicpodscore"

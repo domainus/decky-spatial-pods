@@ -1,4 +1,5 @@
 use std::ffi::{c_float, c_int, CString};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -152,12 +153,22 @@ impl PipeWireEngine {
             "pipewire"
         };
 
-        let child = Command::new(pw_bin)
-            .arg("-c")
+        let mut cmd = Command::new(pw_bin);
+        cmd.arg("-c")
             .arg(&self.conf_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // Ensure the filter-chain child exits immediately if spatialpods-daemon ever terminates.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+
+        let child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn {pw_bin}: {e}"))?;
 

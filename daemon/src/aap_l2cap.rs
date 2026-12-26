@@ -120,7 +120,10 @@ impl<'a> PbReader<'a> {
     }
 }
 
-/// Extract RTBuddy sensor command payload from an AAP 0x17 packet.
+/// Extract RTBuddy sensor payload from an AAP 0x17 packet.
+/// Supports both:
+/// - Protobuf field 3 (`sensorStream`, AirPods Pro 2/3 & AirPods 3/4): 2-byte LE service ID + 58-byte payload
+/// - Protobuf field 7 (`command`, AirPods Max 2): submessage { field 1: service, field 3: payload }
 pub fn extract_rtbuddy_payload(packet: &[u8]) -> Option<(i32, &[u8])> {
     if packet.len() < 12 || packet[0..4] != AAP_PREFIX || packet[4] != 0x17 || packet[5] != 0x00 {
         return None;
@@ -134,6 +137,10 @@ pub fn extract_rtbuddy_payload(packet: &[u8]) -> Option<(i32, &[u8])> {
     let mut reader = PbReader::new(&packet[12..12 + pb_len]);
 
     while let Some((num, wire, _, bytes)) = reader.next_field() {
+        if num == 3 && wire == 2 && bytes.len() >= 60 {
+            let svc = u16::from_le_bytes([bytes[0], bytes[1]]) as i32;
+            return Some((svc, &bytes[2..]));
+        }
         if num == 7 && wire == 2 {
             let mut cmd_reader = PbReader::new(bytes);
             let mut service: Option<i32> = None;
@@ -421,5 +428,22 @@ mod tests {
         assert!(decoded.is_some(), "expected valid head-tracking decode");
         let (yaw, _pitch, _roll) = decoded.unwrap();
         assert!(yaw.abs() > 10.0, "expected non-trivial yaw, got {yaw}");
+    }
+
+    #[test]
+    fn decodes_real_airpods_pro3_field3_packet() {
+        // Real captured 79-byte AAP 0x17 field-3 DEVMOTION6 packet from AirPods Pro 3 (0x2027)
+        let pkt: [u8; 79] = [
+            0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00, 0x10, 0x00, 0x43, 0x00, 0x08, 0x8a,
+            0x16, 0x10, 0x03, 0x1a, 0x3c, 0x10, 0x00, 0x01, 0xb0, 0xaf, 0xe7, 0x5b, 0xf4, 0x03,
+            0x00, 0x00, 0x03, 0x00, 0x43, 0x87, 0x7b, 0xff, 0x5a, 0x00, 0x00, 0x00, 0x00, 0x9f,
+            0xb9, 0x59, 0xbe, 0x22, 0xce, 0x06, 0x00, 0xfc, 0xff, 0xfe, 0xff, 0x9c, 0x84, 0x9c,
+            0x84, 0x9c, 0x84, 0xf1, 0xff, 0x08, 0x00, 0x09, 0x00, 0x12, 0xfc, 0xd5, 0x00, 0xa5,
+            0x00, 0x6f, 0x41, 0x8b, 0x39, 0xfe, 0x23, 0x00, 0x00,
+        ];
+        let decoded = decode_aap_head_tracking(&pkt);
+        assert!(decoded.is_some(), "expected real AirPods Pro 3 packet to decode");
+        let (yaw, pitch, roll) = decoded.unwrap();
+        assert!(yaw.is_finite() && pitch.is_finite() && roll.is_finite());
     }
 }

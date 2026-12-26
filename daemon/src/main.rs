@@ -365,6 +365,7 @@ async fn main() {
     let mut mp_watch = mp_state_rx;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3));
+        let mut was_device_connected = false;
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -376,19 +377,21 @@ async fn main() {
                 changed = mp_watch.changed() => {
                     if changed.is_err() { break; }
                     let mut st = state_watch.lock().await;
-                    if st.config.auto_activate_on_airpods {
-                        let connected = st
-                            .magicpods_rx
-                            .borrow()
-                            .active_device
-                            .as_ref()
-                            .map(|d| d.connected)
-                            .unwrap_or(false);
-                        if connected && st.config.mode == SpatialMode::Off {
+                    let mp_snap = st.magicpods_rx.borrow().clone();
+                    let device_connected = mp_snap
+                        .active_device
+                        .as_ref()
+                        .map(|d| d.connected)
+                        .unwrap_or(false);
+                    if st.config.auto_activate_on_airpods && mp_snap.connected {
+                        if device_connected && !was_device_connected && st.config.mode == SpatialMode::Off {
                             st.config.mode = SpatialMode::Static;
-                        } else if !connected && st.config.mode != SpatialMode::Off {
+                        } else if !device_connected && was_device_connected && st.config.mode != SpatialMode::Off {
                             st.config.mode = SpatialMode::Off;
                         }
+                    }
+                    if mp_snap.connected {
+                        was_device_connected = device_connected;
                     }
                     st.reconcile();
                 }
