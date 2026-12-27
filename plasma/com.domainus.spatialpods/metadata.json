@@ -13,7 +13,7 @@
     "Id": "com.domainus.spatialpods",
     "License": "GPL-3.0-only",
     "Name": "SpatialPods",
-    "Version": "0.1.6",
+    "Version": "0.1.7",
     "Website": "https://github.com/domainus/decky-spatial-pods"
   },
   "X-Plasma-API": "declarativeappletscript",

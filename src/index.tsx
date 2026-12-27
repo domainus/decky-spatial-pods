@@ -415,10 +415,30 @@ function Content() {
           // ignore
         }
       } else {
-        setUpdateMsg(res.error || "Update failed");
+        const errMsg = res.error || "Update failed";
+        setUpdateMsg(errMsg);
+        try {
+          toaster.toast({
+            title: "SpatialPods Update Failed",
+            body: errMsg,
+            duration: 5000,
+          });
+        } catch {
+          // ignore
+        }
       }
     } catch (err) {
-      setUpdateMsg(String(err));
+      const errMsg = String(err);
+      setUpdateMsg(errMsg);
+      try {
+        toaster.toast({
+          title: "SpatialPods Update Failed",
+          body: errMsg,
+          duration: 5000,
+        });
+      } catch {
+        // ignore
+      }
     } finally {
       setUpdating(false);
     }

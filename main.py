@@ -221,9 +221,16 @@ class Plugin:
 
         preexec = None
         if os.geteuid() == 0 and uid != 0:
+            pw_name = pwd.getpwuid(uid).pw_name
+
             def _drop_privs() -> None:
+                try:
+                    os.initgroups(pw_name, gid)
+                except OSError:
+                    pass
                 os.setgid(gid)
                 os.setuid(uid)
+
             preexec = _drop_privs
 
         try:
@@ -930,24 +937,36 @@ class Plugin:
                     "ok": False,
                     "error": "Invalid SpatialPods-Decky.zip layout (missing SpatialPods/)",
                 }
+            if not os.access(self._plugin_dir, os.W_OK):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Plugin directory {self._plugin_dir} is not writable "
+                        f"(running as uid={os.geteuid()}; requires plugin.json flags=[\"root\"])."
+                    ),
+                }
             self._stop_daemon()
-            new_bin = decky_src / "bin" / "spatialpods-daemon"
-            if new_bin.is_file():
-                (self._plugin_dir / "bin").mkdir(parents=True, exist_ok=True)
-                staged = self._plugin_dir / "bin" / "spatialpods-daemon.new"
-                shutil.copy2(new_bin, staged)
-                staged.chmod(0o755)
-                staged.replace(self._plugin_dir / "bin" / "spatialpods-daemon")
-            for item in decky_src.iterdir():
-                if item.name == "bin":
-                    continue
-                dest = self._plugin_dir / item.name
-                if item.is_dir():
-                    if item.name == "dist" and dest.is_dir():
-                        shutil.rmtree(dest, ignore_errors=True)
-                    shutil.copytree(item, dest, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(item, dest)
+            try:
+                new_bin = decky_src / "bin" / "spatialpods-daemon"
+                if new_bin.is_file():
+                    (self._plugin_dir / "bin").mkdir(parents=True, exist_ok=True)
+                    staged = self._plugin_dir / "bin" / "spatialpods-daemon.new"
+                    shutil.copy2(new_bin, staged)
+                    staged.chmod(0o755)
+                    staged.replace(self._plugin_dir / "bin" / "spatialpods-daemon")
+                for item in decky_src.iterdir():
+                    if item.name == "bin":
+                        continue
+                    dest = self._plugin_dir / item.name
+                    if item.is_dir():
+                        if item.name == "dist" and dest.is_dir():
+                            shutil.rmtree(dest, ignore_errors=True)
+                        shutil.copytree(item, dest, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(item, dest)
+            except Exception:
+                self._start_daemon()
+                raise
             self._start_daemon()
             # Trigger a clean asynchronous Decky reload so the updated main.py + dist/index.js load automatically.
             if os.geteuid() == 0 and shutil.which("systemctl"):
@@ -1245,6 +1264,7 @@ class Plugin:
                     await self._sync_config_with_retry(attempts=20)
             return res
         except Exception as exc:
+            decky.logger.exception("SpatialPods self-update failed")
             return {"ok": False, "error": f"Update failed: {exc}"}
 
     async def install_magicpods_core(self) -> Dict[str, Any]:
