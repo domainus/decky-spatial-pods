@@ -253,7 +253,7 @@ async def run(plugin_dir: Path, runtime_dir: Path) -> None:
         "url": f"http://127.0.0.1:{port}",
         "token": token,
         "pid": os.getpid(),
-        "version": "0.1.7",
+        "version": "0.1.8",
     }
     tmp_path = runtime_dir / "daemon.json.tmp"
     tmp_path.write_text(json.dumps(info, indent=2), encoding="utf-8")

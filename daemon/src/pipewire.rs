@@ -767,6 +767,42 @@ pub fn move_active_streams_to_sink_filtered(sink_name: &str, only_running: bool)
     }
 }
 
+/// Returns true if an uncorked local voice/phone communication stream (Discord/Zoom/Meet/etc.)
+/// is currently playing, so SpatialPods can auto-bypass 7.1 HRTF during calls.
+pub fn has_active_voice_call_stream() -> bool {
+    let pactl = tool_bin("pactl");
+    let Ok(output) = Command::new(&pactl)
+        .args(["--format=json", "list", "sink-inputs"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return false;
+    };
+    let Some(inputs) = val.as_array() else {
+        return false;
+    };
+    for inp in inputs {
+        if inp.get("corked").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let role = inp
+            .get("properties")
+            .and_then(|p| p.get("media.role"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if role == "phone" || role == "communication" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detect active Bluetooth card codec and available A2DP profiles via `pactl` (standalone fallback).
 pub fn detect_bluetooth_codec(mac: Option<&str>) -> (Option<String>, Option<String>, Vec<CodecOption>) {
     let output = match Command::new(tool_bin("pactl"))

@@ -34,8 +34,9 @@ use crate::math::{
 use crate::opentrack::run_opentrack_listener;
 use crate::pipewire::{
     cleanup_stale_filter_chains, detect_bluetooth_codec, find_bluetooth_sink_for_mac,
-    find_node_id_by_name, move_active_streams_to_sink, set_bluetooth_codec,
-    spawn_speaker_test_sweep, PipeWireEngine, PipeWireGraphParams, VIRTUAL_SINK_NAME,
+    find_node_id_by_name, has_active_voice_call_stream, move_active_streams_to_sink,
+    set_bluetooth_codec, spawn_speaker_test_sweep, PipeWireEngine, PipeWireGraphParams,
+    VIRTUAL_SINK_NAME,
 };
 
 #[derive(Debug, Deserialize)]
@@ -136,6 +137,7 @@ impl RuntimeState {
                     supports_head_tracking: false,
                     magicpods_head_tracking_api: false,
                     magicpods_head_tracking_selected: None,
+                    magicpods_owns_connection: None,
                     bluetooth_codec: codec_id,
                     bluetooth_codec_options: codec_opts,
                     source: "pipewire".to_string(),
@@ -257,10 +259,16 @@ impl RuntimeState {
             && ((mp.connected && connected_device.is_none()) || (!mp.connected && bt_sink.is_none()))
         {
             Some("disconnected".to_string())
+        } else if self.config.auto_activate_on_airpods
+            && connected_device.and_then(|d| d.magicpods_owns_connection) == Some(false)
+        {
+            Some("yielded".to_string())
         } else if self.config.pause_on_ear_remove
             && connected_device.and_then(|d| d.in_ear) == Some(false)
         {
             Some("not_worn".to_string())
+        } else if has_active_voice_call_stream() {
+            Some("voice_call".to_string())
         } else {
             None
         };
@@ -782,9 +790,7 @@ async fn main() {
                     if wall_dt - mono_dt > 8.0 {
                         st.handle_system_resume();
                     } else {
-                        if st.config.mode != SpatialMode::Off
-                            && (!st.pw.is_active() || st.config.auto_activate_on_airpods)
-                        {
+                        if st.config.mode != SpatialMode::Off {
                             st.reconcile_with_mode(true);
                         }
                         st.check_imu_health();

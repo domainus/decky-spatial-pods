@@ -87,7 +87,9 @@ PlasmoidItem {
 
     function formatBypass(reason) {
         if (reason === "disconnected") return "Bypassed (AirPods disconnected)"
+        if (reason === "yielded") return "Bypassed (Audio on another device)"
         if (reason === "not_worn") return "Bypassed (Earbuds removed)"
+        if (reason === "voice_call") return "Bypassed (Voice call active)"
         return "Bypassed"
     }
 
@@ -894,7 +896,7 @@ PlasmoidItem {
                         Layout.fillWidth: true
                         font.pointSize: Kirigami.Theme.smallFont.pointSize
                         opacity: 0.65
-                        text: "v" + ((root.resp && root.resp.plugin_version) ? root.resp.plugin_version : "0.1.7")
+                        text: "v" + ((root.resp && root.resp.plugin_version) ? root.resp.plugin_version : "0.1.8")
                     }
                     PlasmaComponents3.Button {
                         enabled: !root.checkingUpdate && !root.updating

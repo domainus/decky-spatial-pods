@@ -120,6 +120,7 @@ pub struct ActiveDevice {
     pub supports_head_tracking: bool,
     pub magicpods_head_tracking_api: bool,
     pub magicpods_head_tracking_selected: Option<bool>,
+    pub magicpods_owns_connection: Option<bool>,
     pub bluetooth_codec: Option<String>,
     pub bluetooth_codec_options: Vec<CodecOption>,
     pub source: String,

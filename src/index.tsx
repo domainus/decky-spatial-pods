@@ -211,7 +211,9 @@ function getRunningAppId(): string | null {
 
 function formatBypassReason(reason: string | null | undefined): string {
   if (reason === "disconnected") return "Bypassed (AirPods disconnected)";
+  if (reason === "yielded") return "Bypassed (Audio on another device)";
   if (reason === "not_worn") return "Bypassed (Earbuds removed)";
+  if (reason === "voice_call") return "Bypassed (Voice call active)";
   return "Bypassed";
 }
 
